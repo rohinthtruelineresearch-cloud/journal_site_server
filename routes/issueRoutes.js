@@ -29,7 +29,7 @@ router.get('/next-number/:volume', protect, async (req, res) => {
 // @route   POST /api/issues/publish
 // @access  Private (Admin)
 router.post('/publish', protect, async (req, res) => {
-    const { volume, issue: requestedIssue, title, description } = req.body;
+    const { volume, issue: requestedIssue, title, description, publishedMonth } = req.body;
 
     if (!volume) {
         return res.status(400).json({ success: false, message: "Volume number is required" });
@@ -37,14 +37,20 @@ router.post('/publish', protect, async (req, res) => {
 
     try {
         let issueNumber;
+        const pubDate = publishedMonth ? new Date(`${publishedMonth}-01`) : Date.now();
 
         if (requestedIssue) {
             // Logic 1: Use strictly requested Issue Number
             issueNumber = requestedIssue;
 
             // Check if it exists
-            const existingIssue = await Issue.findOne({ volume, issue: issueNumber });
+            let existingIssue = await Issue.findOne({ volume, issue: issueNumber });
             if (existingIssue) {
+                // Update publicationDate if specified
+                if (publishedMonth) {
+                    existingIssue.publicationDate = pubDate;
+                    await existingIssue.save();
+                }
                 return res.status(200).json(existingIssue);
             }
         } else {
@@ -58,7 +64,8 @@ router.post('/publish', protect, async (req, res) => {
             issue: issueNumber,
             title: title || `Volume ${volume}, Issue ${issueNumber}`,
             description,
-            type: req.body.type || 'regular'
+            type: req.body.type || 'regular',
+            publicationDate: pubDate
         });
 
         res.status(201).json(issue);

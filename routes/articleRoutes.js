@@ -167,6 +167,35 @@ router.get('/', async (req, res) => {
 });
 
 // @desc    Get single article
+// @route   GET /api/articles/by-slug/:volume/:issue/:articleNumber
+// @access  Public
+router.get('/by-slug/:volume/:issue/:articleNumber', async (req, res) => {
+  try {
+    const { volume, issue, articleNumber } = req.params;
+    
+    // Parse volume1 -> 1, issue1 -> 1, article1 -> 1
+    const volNum = volume.replace(/\D/g, '');
+    const issueNum = issue.replace(/\D/g, '');
+    const artNum = articleNumber.replace(/\D/g, '');
+
+    const issueString = `Vol ${volNum}, Issue ${issueNum}`;
+    
+    const article = await Article.findOne({ 
+      issue: issueString, 
+      articleNumber: Number(artNum),
+      status: 'published' // Optional: ensure it's published, though searching by these means it likely is
+    });
+
+    if (article) {
+      res.json(article);
+    } else {
+      res.status(404).json({ success: false, message: 'Article not found' });
+    }
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // @route   GET /api/articles/:id
 // @access  Public
 router.get('/:id', async (req, res) => {
@@ -392,7 +421,9 @@ router.put('/:id', protect, async (req, res) => {
     abstract,
     authors,
     articleNumber,
-    issue
+    issue,
+    doi,
+    publishedDate
   } = req.body;
 
   try {
@@ -419,6 +450,10 @@ router.put('/:id', protect, async (req, res) => {
            if (authors) article.authors = authors;
            if (articleNumber) article.articleNumber = articleNumber;
            if (issue) article.issue = issue;
+           if (doi !== undefined) article.doi = doi;
+           if (publishedDate !== undefined) {
+               article.publishedDate = publishedDate ? new Date(publishedDate) : null;
+           }
            
       } else if (isReviewer) {
           // Reviewer updates THEIR specific entry
@@ -461,11 +496,12 @@ router.delete('/:id', protect, admin, async (req, res) => {
 // @route   PUT /api/articles/:id/doi
 // @access  Private/Admin
 router.put('/:id/doi', protect, admin, async (req, res) => {
+  const { doi } = req.body;
   try {
     const article = await Article.findById(req.params.id);
 
     if (article) {
-      article.doi = `10.66153/${article._id}`; // Simple DOI generation logic
+      article.doi = doi || `10.66153/jaeid.${new Date().getFullYear()}.${article.articleNumber || article._id.toString().slice(-4)}`;
       const updatedArticle = await article.save();
       // await clearCache(`article_${req.params.id}`);
       res.json(updatedArticle);
@@ -477,11 +513,193 @@ router.put('/:id/doi', protect, admin, async (req, res) => {
   }
 });
 
+// @desc    Get CrossRef XML for an article
+// @route   GET /api/articles/:id/crossref-xml
+// @access  Private/Admin
+router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
+  try {
+    const article = await Article.findById(req.params.id);
+    if (!article) {
+      return res.status(404).json({ success: false, message: 'Article not found' });
+    }
+
+    // Parse issue details
+    const volumeMatch = article.issue ? article.issue.match(/Vol (\d+)/i) : null;
+    const issueMatch = article.issue ? article.issue.match(/Issue (\d+)/i) : null;
+    const volume = volumeMatch ? volumeMatch[1] : '1';
+    const issueNum = issueMatch ? issueMatch[1] : '1';
+
+    // Parse publication dates
+    const pubDate = article.publishedDate || article.createdAt || new Date();
+    const pubYear = pubDate.getFullYear();
+    const pubMonth = String(pubDate.getMonth() + 1).padStart(2, '0');
+    const pubDay = String(pubDate.getDate()).padStart(2, '0');
+
+    const timestamp = new Date().toISOString().replace(/[-T:.Z]/g, '').slice(0, 14) + '000';
+
+    // Helper to escape XML special characters
+    const escapeXml = (unsafe) => {
+      if (unsafe === null || unsafe === undefined) return '';
+      return unsafe.toString().replace(/[<>&'"]/g, (c) => {
+        switch (c) {
+          case '<': return '&lt;';
+          case '>': return '&gt;';
+          case '&': return '&amp;';
+          case '\'': return '&apos;';
+          case '"': return '&quot;';
+          default: return c;
+        }
+      });
+    };
+
+    // Build contributors XML
+    let contributorsXml = '';
+    if (article.authors && article.authors.length > 0) {
+      article.authors.forEach((author, index) => {
+        const seq = index === 0 ? 'first' : 'additional';
+        
+        let givenName = '';
+        let surname = '';
+        let instName = '';
+        let orcidVal = '';
+        
+        if (typeof author === 'string') {
+          const parts = author.trim().split(/\s+/);
+          if (parts.length > 1) {
+            givenName = parts[0];
+            surname = parts.slice(1).join(' ');
+          } else {
+            surname = parts[0] || '';
+          }
+        } else if (author && typeof author === 'object') {
+          givenName = author.firstName || '';
+          surname = author.lastName || '';
+          instName = author.institution || '';
+          orcidVal = author.orcid || '';
+          
+          if (!givenName && !surname && author.name) {
+            const parts = author.name.trim().split(/\s+/);
+            if (parts.length > 1) {
+              givenName = parts[0];
+              surname = parts.slice(1).join(' ');
+            } else {
+              surname = parts[0] || '';
+            }
+          }
+        }
+
+        contributorsXml += `
+          <person_name contributor_role="author" sequence="${seq}" language="en">
+            <given_name>${escapeXml(givenName)}</given_name>
+            <surname>${escapeXml(surname)}</surname>
+            ${instName ? `
+            <affiliations>
+              <institution>
+                <institution_name>${escapeXml(instName)}</institution_name>
+              </institution>
+            </affiliations>` : ''}
+            ${orcidVal ? `<orcid>${escapeXml(orcidVal)}</orcid>` : ''}
+          </person_name>`;
+      });
+    }
+
+    const doi = article.doi || `10.66153/jaeid.${pubYear}.${article.articleNumber || article._id.toString().slice(-4)}`;
+    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || 'https://www.jaeid.com';
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://journal-site-server-1.onrender.com';
+    const articleUrl = `${siteUrl}/article/${article._id}`;
+    
+    // Construct PDF url
+    let pdfUrl = '';
+    if (article.pdfUrl) {
+      pdfUrl = article.pdfUrl.startsWith('http')
+        ? article.pdfUrl
+        : `${apiUrl}${article.pdfUrl.startsWith('/') ? '' : '/'}${article.pdfUrl}`;
+    }
+
+    const xml = `<?xml version="1.0" encoding="utf-8"?>
+<doi_batch xmlns="http://www.crossref.org/schema/5.4.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:jats="http://www.ncbi.nlm.nih.gov/JATS1" xmlns:ai="http://www.crossref.org/AccessIndicators.xsd" version="5.4.0" xsi:schemaLocation="http://www.crossref.org/schema/5.4.0 https://www.crossref.org/schemas/crossref5.4.0.xsd">
+  <head>
+    <doi_batch_id>JAEID_${timestamp}</doi_batch_id>
+    <timestamp>${timestamp}</timestamp>
+    <depositor>
+      <depositor_name>Trueline Publisher</depositor_name>
+      <email_address>editor@jaeid.com</email_address>
+    </depositor>
+    <registrant>Trueline Publisher</registrant>
+  </head>
+  <body>
+    <journal>
+      <journal_metadata>
+        <full_title>Journal of AI Enabled Innovation and Discovery</full_title>
+        <abbrev_title>JAEID</abbrev_title>
+        <issn media_type="electronic">2583-9942</issn>
+      </journal_metadata>
+      <journal_issue>
+        <publication_date media_type="online">
+          <month>${pubMonth}</month>
+          <day>${pubDay}</day>
+          <year>${pubYear}</year>
+        </publication_date>
+        <journal_volume>
+          <volume>${volume}</volume>
+        </journal_volume>
+        <issue>${issueNum}</issue>
+      </journal_issue>
+      <journal_article publication_type="full_text" language="en">
+        <titles>
+          <title>${escapeXml(article.title)}</title>
+        </titles>
+        <contributors>${contributorsXml}
+        </contributors>
+        <jats:abstract xml:lang="en">
+          <jats:p>${escapeXml(article.abstract)}</jats:p>
+        </jats:abstract>
+        <publication_date media_type="online">
+          <month>${pubMonth}</month>
+          <day>${pubDay}</day>
+          <year>${pubYear}</year>
+        </publication_date>
+        ${article.articleNumber ? `
+        <pages>
+          <first_page>${article.articleNumber}</first_page>
+          <last_page>${article.articleNumber}</last_page>
+        </pages>` : ''}
+        <ai:program name="AccessIndicators">
+          <ai:license_ref>https://creativecommons.org/licenses/by/4.0</ai:license_ref>
+        </ai:program>
+        <doi_data>
+          <doi>${escapeXml(doi)}</doi>
+          <resource>${escapeXml(articleUrl)}</resource>
+          ${pdfUrl ? `
+          <collection property="crawler-based">
+            <item crawler="iParadigms">
+              <resource>${escapeXml(pdfUrl)}</resource>
+            </item>
+          </collection>
+          <collection property="text-mining">
+            <item>
+              <resource mime_type="application/pdf">${escapeXml(pdfUrl)}</resource>
+            </item>
+          </collection>` : ''}
+        </doi_data>
+      </journal_article>
+    </journal>
+  </body>
+</doi_batch>`;
+
+    res.header('Content-Type', 'application/xml');
+    res.header('Content-Disposition', `attachment; filename="jaeid-crossref-${article._id}.xml"`);
+    res.send(xml);
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // @desc    Update article Issue
 // @route   PUT /api/articles/:id/issue
 // @access  Private/Admin
 router.put('/:id/issue', protect, admin, async (req, res) => {
-  const { issue, articleNumber } = req.body;
+  const { issue, articleNumber, publishedDate } = req.body;
   try {
     const article = await Article.findById(req.params.id);
 
@@ -490,6 +708,11 @@ router.put('/:id/issue', protect, admin, async (req, res) => {
       article.status = 'published'; // Auto-publish
       if (articleNumber) {
           article.articleNumber = articleNumber;
+      }
+      if (publishedDate) {
+          article.publishedDate = new Date(publishedDate);
+      } else if (!article.publishedDate) {
+          article.publishedDate = Date.now();
       }
       const updatedArticle = await article.save();
       // await clearCache(`article_${req.params.id}`);
