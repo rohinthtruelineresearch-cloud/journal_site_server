@@ -1,38 +1,41 @@
-// Final proofreading before publication.
+// Final proofreading before publication, on the full paper as HTML.
 //
-// 1. An admin sends a proof on an accepted paper: a list of points, each naming the ONE part
-//    of the paper the author may change for it (title, abstract, keywords, authors, funding,
-//    manuscript file, or "other" = reply only). Status becomes "proofreading".
-// 2. The submitting author answers every point and may change only the parts those points
-//    name. Anything else in the request is refused. Author emails and the number of authors
-//    never change here.
-// 3. The admin approves (status back to "accepted", ready to publish) or sends another round.
+// 1. An admin uploads the final Word file of an accepted paper. It is converted to HTML and
+//    sent to the author with optional points to check. Status becomes "proofreading".
+// 2. The submitting author edits the paper (drafts can be saved), replies to the points and
+//    returns it.
+// 3. The admin reviews the author's changes as tracked changes, accepts or rejects each one,
+//    and then either approves the result (it becomes the article's full text and the status
+//    goes back to "accepted", ready to publish) or sends the merged result for another round.
 //
-// Mounted at /api/articles (see server.js).
+// All HTML is sanitized on the way in. Mounted at /api/articles (see server.js).
 const express = require('express');
+const multer = require('multer');
+const path = require('path');
 const router = express.Router();
 const Article = require('../models/Article');
-const { PROOF_FIELDS } = require('../models/Article');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
 const { protect, admin } = require('../middleware/authMiddleware');
 const { saveFile } = require('../utils/storage');
-const upload = require('../utils/documentUpload');
 const sendEmail = require('../utils/sendEmail');
+const { convertDocxToHtml, sanitizePaperHtml, isEmptyHtml, MAX_HTML_LENGTH } = require('../utils/paperHtml');
 
-const FIELD_LABELS = {
-  title: 'Title',
-  abstract: 'Abstract',
-  keywords: 'Keywords',
-  authors: 'Author details',
-  funding: 'Funding information',
-  manuscript: 'Corrected manuscript file',
-  other: 'Other (reply only)',
-};
-// Parts of the paper that can be sent as changes (the manuscript comes as a file upload)
-const EDITABLE_FIELDS = ['title', 'abstract', 'keywords', 'authors', 'funding'];
-const AUTHOR_EDITABLE_KEYS = ['firstName', 'lastName', 'orcid', 'institution', 'city', 'country'];
 const MAX_ITEMS = 30;
+const MAX_ROUNDS = 5;
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+// HTML travels as multipart fields: the app-wide JSON parser only accepts 100 KB
+const proofForm = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024, fieldSize: 3 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const isDocx = path.extname(file.originalname).toLowerCase() === '.docx'
+      && [DOCX_MIME, 'application/octet-stream', 'application/zip'].includes(file.mimetype);
+    if (isDocx) return cb(null, true);
+    cb(new ProofError('Please upload the final paper as a Word .docx file'));
+  },
+});
 
 class ProofError extends Error {}
 
@@ -40,6 +43,7 @@ const latestProof = (article) => (article.proofs && article.proofs.length ? arti
 const isSubmitter = (article, user) => article.submittedBy && article.submittedBy.toString() === user._id.toString();
 const paperLabel = (article) => article.manuscriptId || 'Manuscript';
 const frontendUrl = () => (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+const proofFolder = (article, number) => `proofs/${article.manuscriptId || article._id}/P${number}`;
 
 const parseJson = (value, fallback) => {
   if (value === undefined || value === null || value === '') return fallback;
@@ -47,7 +51,30 @@ const parseJson = (value, fallback) => {
   try { return JSON.parse(value); } catch { throw new ProofError('Malformed request data'); }
 };
 const cleanText = (value, max) => String(value ?? '').trim().slice(0, max);
-const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Sanitize HTML that came from a browser and check it is usable
+const cleanPaperHtml = (raw, what) => {
+  const html = sanitizePaperHtml(raw);
+  if (isEmptyHtml(html)) throw new ProofError(`The ${what} is empty`);
+  if (html.length > MAX_HTML_LENGTH) throw new ProofError(`The ${what} is too large (over 1 MB of text)`);
+  return html;
+};
+
+// multer errors (wrong file type, too large) become 400s
+const withForm = (middleware) => (req, res, next) => middleware(req, res, (err) => {
+  if (!err) return next();
+  const message = err instanceof ProofError ? err.message
+    : err.code === 'LIMIT_FILE_SIZE' ? 'The file is larger than 50 MB'
+      : err.code === 'LIMIT_FIELD_VALUE' ? 'The paper is too large to send'
+        : 'Could not read the upload';
+  res.status(400).json({ success: false, message });
+});
+
+const sendError = (res, error, label) => {
+  if (error instanceof ProofError) return res.status(400).json({ success: false, message: error.message });
+  console.error(`${label}:`, error);
+  res.status(500).json({ success: false, message: error.message });
+};
 
 // Notifications and emails must never make the main action fail
 const notify = async (entries) => {
@@ -70,18 +97,20 @@ const markEditorActivity = (article, user) => {
   article.lastEditorViewBy = user._id;
 };
 
-// @desc    Send a proof to the author (first round, or another round after the author replied)
+// @desc    Send the paper to the author for proofreading.
+//          First round: upload the final Word file (field "sourceFile").
+//          Another round (after the author returned the last one): send the merged HTML
+//          (field "sourceHtml") instead.
 // @route   POST /api/articles/:id/proof
 // @access  Private/Admin
-router.post('/:id/proof', protect, admin, upload.single('proofFile'), async (req, res) => {
+router.post('/:id/proof', protect, admin, withForm(proofForm.single('sourceFile')), async (req, res) => {
   try {
     const article = await Article.findById(req.params.id);
     if (!article) return res.status(404).json({ success: false, message: 'Article not found' });
 
     const current = latestProof(article);
-    const canStart = article.status === 'accepted'
-      || (article.status === 'proofreading' && current && current.status === 'returned');
-    if (!canStart) {
+    const anotherRound = article.status === 'proofreading' && current && current.status === 'returned';
+    if (article.status !== 'accepted' && !anotherRound) {
       return res.status(400).json({
         success: false,
         message: article.status === 'proofreading'
@@ -89,45 +118,62 @@ router.post('/:id/proof', protect, admin, upload.single('proofFile'), async (req
           : 'Proofreading can be started once the paper is accepted',
       });
     }
+    if ((article.proofs || []).length >= MAX_ROUNDS) {
+      return res.status(400).json({ success: false, message: `A paper can have at most ${MAX_ROUNDS} proofreading rounds` });
+    }
 
     const rawItems = parseJson(req.body.items, []);
-    if (!Array.isArray(rawItems) || rawItems.length === 0) {
-      return res.status(400).json({ success: false, message: 'Add at least one point for the author to correct' });
+    if (!Array.isArray(rawItems) || rawItems.length > MAX_ITEMS) {
+      return res.status(400).json({ success: false, message: `Send at most ${MAX_ITEMS} points` });
     }
-    if (rawItems.length > MAX_ITEMS) {
-      return res.status(400).json({ success: false, message: `At most ${MAX_ITEMS} points per proof` });
-    }
-    const items = rawItems.map((item) => ({
-      field: item && item.field,
-      instruction: cleanText(item && item.instruction, 2000),
-      requestedBy: item && item.requestedBy === 'reviewer' ? 'reviewer' : 'editor',
-    }));
-    if (items.some(i => !PROOF_FIELDS.includes(i.field))) {
-      return res.status(400).json({ success: false, message: 'Each point must name a valid part of the paper' });
-    }
-    if (items.some(i => !i.instruction)) {
-      return res.status(400).json({ success: false, message: 'Each point needs an instruction for the author' });
-    }
+    const items = rawItems
+      .map((item) => ({
+        instruction: cleanText(item && item.instruction, 2000),
+        requestedBy: item && item.requestedBy === 'reviewer' ? 'reviewer' : 'editor',
+      }))
+      .filter((item) => item.instruction);
 
     let dueDate;
     if (req.body.dueDate) {
       dueDate = new Date(req.body.dueDate);
-      if (Number.isNaN(dueDate.getTime())) {
-        return res.status(400).json({ success: false, message: 'Invalid due date' });
-      }
+      if (Number.isNaN(dueDate.getTime())) return res.status(400).json({ success: false, message: 'Invalid due date' });
     }
 
     const number = (article.proofs || []).length + 1;
-    const proofFileUrl = req.file
-      ? await saveFile(req.file, `proofs/${article.manuscriptId || article._id}/P${number}`, req)
-      : undefined;
+    let sourceHtml;
+    let sourceFileUrl;
+    let conversion = null;
 
+    if (req.file) {
+      const folder = proofFolder(article, number);
+      try {
+        conversion = await convertDocxToHtml(req.file.buffer, (file) => saveFile(file, `${folder}/images`, req));
+      } catch (err) {
+        console.error('Word conversion failed:', err.message);
+        throw new ProofError('Could not read the Word file. Please check it opens in Word and is saved as .docx');
+      }
+      sourceHtml = conversion.html;
+      if (isEmptyHtml(sourceHtml)) throw new ProofError('The Word file has no text');
+      if (sourceHtml.length > MAX_HTML_LENGTH) throw new ProofError('The paper is too large (over 1 MB of text)');
+      sourceFileUrl = await saveFile(req.file, folder, req);
+    } else if (anotherRound && req.body.sourceHtml) {
+      sourceHtml = cleanPaperHtml(req.body.sourceHtml, 'paper');
+    } else {
+      return res.status(400).json({ success: false, message: 'Please upload the final paper as a Word .docx file' });
+    }
+
+    if (anotherRound) {
+      current.status = 'superseded';
+      current.closedBy = req.user._id;
+      current.closedAt = new Date();
+    }
     article.proofs.push({
       number,
       message: cleanText(req.body.message, 5000),
-      proofFileUrl,
       dueDate,
       items,
+      sourceFileUrl,
+      sourceHtml,
       sentBy: req.user._id,
     });
     article.status = 'proofreading';
@@ -147,37 +193,66 @@ router.post('/:id/proof', protect, admin, upload.single('proofFile'), async (req
       await emailUser(article.submittedBy,
         `Final proofreading requested: ${paperLabel(article)}`,
         `Your accepted paper "${article.title}" (${paperLabel(article)}) is ready for final proofreading.\n\n`
-        + `The editor has listed ${items.length} point(s) to check. Only the parts of the paper named in those points can be changed.\n`
+        + 'Please read the full paper on the proofreading page, correct any errors directly in the text, and return it to the editor.\n'
+        + (items.length ? `The editor has also listed ${items.length} point(s) for you to check.\n` : '')
         + (dueDate ? `Please reply by ${dueDate.toDateString()}.\n` : '')
         + `\nOpen the proofreading page: ${frontendUrl()}${link}\n`);
     }
 
-    res.status(201).json(updated);
+    res.status(201).json({
+      article: updated,
+      conversion: conversion && { images: conversion.imageCount, skippedImages: conversion.skippedImages },
+    });
   } catch (error) {
-    if (error instanceof ProofError) return res.status(400).json({ success: false, message: error.message });
-    console.error('Send proof error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    sendError(res, error, 'Send proof error');
   }
 });
 
-// @desc    Author returns the proof: replies to every point and changes only the allowed parts
-// @route   PUT /api/articles/:id/proof
-// @access  Private (submitting author, while a proof is awaiting the author)
-router.put('/:id/proof', protect, upload.single('manuscript'), async (req, res) => {
+// Loads the article and checks the caller may edit the open proof
+const loadOpenProofForAuthor = async (req, res) => {
+  const article = await Article.findById(req.params.id);
+  if (!article) {
+    res.status(404).json({ success: false, message: 'Article not found' });
+    return null;
+  }
+  if (!isSubmitter(article, req.user)) {
+    res.status(403).json({ success: false, message: 'Only the submitting author can edit this proof' });
+    return null;
+  }
+  const proof = latestProof(article);
+  if (article.status !== 'proofreading' || !proof || proof.status !== 'awaiting_author') {
+    res.status(400).json({ success: false, message: 'There is no proof waiting for your reply' });
+    return null;
+  }
+  return { article, proof };
+};
+
+// @desc    Save the author's edited paper as a draft (the proof stays open)
+// @route   PUT /api/articles/:id/proof/draft
+// @access  Private (submitting author)
+router.put('/:id/proof/draft', protect, withForm(proofForm.none()), async (req, res) => {
   try {
-    const article = await Article.findById(req.params.id);
-    if (!article) return res.status(404).json({ success: false, message: 'Article not found' });
-    if (!isSubmitter(article, req.user)) {
-      return res.status(403).json({ success: false, message: 'Only the submitting author can return this proof' });
-    }
-    const proof = latestProof(article);
-    if (article.status !== 'proofreading' || !proof || proof.status !== 'awaiting_author') {
-      return res.status(400).json({ success: false, message: 'There is no proof waiting for your reply' });
-    }
+    const loaded = await loadOpenProofForAuthor(req, res);
+    if (!loaded) return;
+    const { article, proof } = loaded;
+    proof.authorHtml = cleanPaperHtml(req.body.html, 'paper');
+    proof.draftSavedAt = new Date();
+    await article.save();
+    res.json({ success: true, draftSavedAt: proof.draftSavedAt });
+  } catch (error) {
+    sendError(res, error, 'Save proof draft error');
+  }
+});
 
-    const allowed = new Set(proof.items.map(i => i.field));
+// @desc    Author returns the edited paper and replies to the points
+// @route   PUT /api/articles/:id/proof
+// @access  Private (submitting author)
+router.put('/:id/proof', protect, withForm(proofForm.none()), async (req, res) => {
+  try {
+    const loaded = await loadOpenProofForAuthor(req, res);
+    if (!loaded) return;
+    const { article, proof } = loaded;
 
-    // A reply is required for every point
     const responses = parseJson(req.body.responses, {});
     if (typeof responses !== 'object' || Array.isArray(responses) || responses === null) {
       throw new ProofError('Malformed replies');
@@ -187,95 +262,11 @@ router.put('/:id/proof', protect, upload.single('manuscript'), async (req, res) 
       return res.status(400).json({ success: false, message: `Please reply to every point (${missing.length} without a reply)` });
     }
 
-    // Only the parts named in the points may change
-    const changes = parseJson(req.body.changes, {});
-    if (typeof changes !== 'object' || Array.isArray(changes) || changes === null) {
-      throw new ProofError('Malformed changes');
-    }
-    const sentFields = Object.keys(changes);
-    const notEditable = sentFields.filter(f => !EDITABLE_FIELDS.includes(f) || !allowed.has(f));
-    if (req.file && !allowed.has('manuscript')) notEditable.push('manuscript');
-    if (notEditable.length) {
-      return res.status(400).json({
-        success: false,
-        message: `These parts were not requested by the editor and cannot be changed: ${notEditable.map(f => FIELD_LABELS[f] || f).join(', ')}`,
-      });
-    }
-    if (allowed.has('manuscript') && !req.file) {
-      return res.status(400).json({ success: false, message: 'Please upload the corrected manuscript file' });
-    }
-
-    const recorded = [];
-    const record = (field, before, after) => {
-      if (!sameValue(before, after)) recorded.push({ field, before, after });
-    };
-
-    if ('title' in changes) {
-      const title = cleanText(changes.title, 500);
-      if (!title) throw new ProofError('The title cannot be empty');
-      record('title', article.title, title);
-      article.title = title;
-    }
-    if ('abstract' in changes) {
-      const abstract = cleanText(changes.abstract, 10000);
-      if (!abstract) throw new ProofError('The abstract cannot be empty');
-      record('abstract', article.abstract, abstract);
-      article.abstract = abstract;
-    }
-    if ('keywords' in changes) {
-      if (!Array.isArray(changes.keywords)) throw new ProofError('Keywords must be a list');
-      const keywords = changes.keywords.map(k => cleanText(k, 100)).filter(Boolean).slice(0, 20);
-      if (!keywords.length) throw new ProofError('Add at least one keyword');
-      record('keywords', [...article.keywords], keywords);
-      article.keywords = keywords;
-    }
-    if ('authors' in changes) {
-      const sent = changes.authors;
-      if (!Array.isArray(sent) || sent.length !== article.authors.length) {
-        throw new ProofError('Authors cannot be added or removed during proofreading');
-      }
-      const before = article.authors.map(a => a.toObject());
-      const after = before.map((existing, idx) => {
-        const next = { ...existing };
-        for (const key of AUTHOR_EDITABLE_KEYS) {
-          if (sent[idx] && sent[idx][key] !== undefined) next[key] = cleanText(sent[idx][key], 300);
-        }
-        if (!next.firstName || !next.lastName) throw new ProofError('Every author needs a first and last name');
-        return next; // email, order, roles and corresponding flag are kept as they were
-      });
-      record('authors', before, after);
-      article.authors = after;
-    }
-    if ('funding' in changes) {
-      const funding = changes.funding || {};
-      const hasFunding = !!funding.hasFunding;
-      const funders = hasFunding && Array.isArray(funding.funders)
-        ? funding.funders
-            .map(f => ({ name: cleanText(f && f.name, 300), grantNumber: cleanText(f && f.grantNumber, 100) }))
-            .filter(f => f.name)
-            .slice(0, 20)
-        : [];
-      const before = {
-        hasFunding: !!article.hasFunding,
-        funders: (article.funders || []).map(f => ({ name: f.name || '', grantNumber: f.grantNumber || '' })),
-      };
-      record('funding', before, { hasFunding, funders });
-      article.hasFunding = hasFunding;
-      article.funders = funders;
-    }
-    if (req.file) {
-      const url = await saveFile(req.file, `proofs/${article.manuscriptId || article._id}/P${proof.number}`, req);
-      if (!article.originalManuscriptUrl) article.originalManuscriptUrl = article.manuscriptUrl;
-      record('manuscript', article.manuscriptUrl || null, url);
-      article.manuscriptUrl = url;
-      proof.correctedManuscriptUrl = url;
-    }
-
+    proof.authorHtml = cleanPaperHtml(req.body.html, 'paper');
     for (const item of proof.items) {
       item.response = cleanText(responses[item._id.toString()], 5000);
     }
     proof.authorNote = cleanText(req.body.authorNote, 5000);
-    proof.changes = recorded;
     proof.status = 'returned';
     proof.returnedAt = new Date();
     const updated = await article.save();
@@ -283,7 +274,7 @@ router.put('/:id/proof', protect, upload.single('manuscript'), async (req, res) 
     const admins = await User.find({ role: 'admin' }).select('_id');
     await notify(admins.map(a => ({
       title: 'Proof Returned by Author',
-      message: `${paperLabel(article)}: "${article.title}" (Proof ${proof.number}) was returned with ${recorded.length} change(s).`,
+      message: `${paperLabel(article)}: "${article.title}" (Proof ${proof.number}) was returned. Review the author's changes.`,
       type: 'update',
       recipient: a._id,
       createdBy: req.user._id,
@@ -292,16 +283,16 @@ router.put('/:id/proof', protect, upload.single('manuscript'), async (req, res) 
 
     res.json(updated);
   } catch (error) {
-    if (error instanceof ProofError) return res.status(400).json({ success: false, message: error.message });
-    console.error('Return proof error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    sendError(res, error, 'Return proof error');
   }
 });
 
-// @desc    Approve the returned proof: the paper goes back to "accepted", ready to publish
+// @desc    Approve the returned proof. "finalHtml" is the paper after the editor accepted or
+//          rejected each change; it becomes the article's full text. Status goes back to
+//          "accepted", ready to publish.
 // @route   POST /api/articles/:id/proof/approve
 // @access  Private/Admin
-router.post('/:id/proof/approve', protect, admin, async (req, res) => {
+router.post('/:id/proof/approve', protect, admin, withForm(proofForm.none()), async (req, res) => {
   try {
     const article = await Article.findById(req.params.id);
     if (!article) return res.status(404).json({ success: false, message: 'Article not found' });
@@ -309,6 +300,10 @@ router.post('/:id/proof/approve', protect, admin, async (req, res) => {
     if (article.status !== 'proofreading' || !proof || proof.status !== 'returned') {
       return res.status(400).json({ success: false, message: 'There is no returned proof to approve' });
     }
+    article.fullTextHtml = cleanPaperHtml(req.body.finalHtml, 'final paper');
+    const count = (value) => (Number.isInteger(Number(value)) && Number(value) >= 0 ? Number(value) : undefined);
+    proof.acceptedChanges = count(req.body.acceptedChanges);
+    proof.rejectedChanges = count(req.body.rejectedChanges);
     proof.status = 'approved';
     proof.closedBy = req.user._id;
     proof.closedAt = new Date();
@@ -326,13 +321,11 @@ router.post('/:id/proof/approve', protect, admin, async (req, res) => {
     }]);
     res.json(updated);
   } catch (error) {
-    console.error('Approve proof error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    sendError(res, error, 'Approve proof error');
   }
 });
 
-// @desc    Cancel the open proof: the paper goes back to "accepted". Changes the author
-//          already returned in this round stay in the paper (they are listed in the proof).
+// @desc    Cancel the open proof: the paper goes back to "accepted" and its full text is unchanged
 // @route   POST /api/articles/:id/proof/cancel
 // @access  Private/Admin
 router.post('/:id/proof/cancel', protect, admin, async (req, res) => {
@@ -350,10 +343,8 @@ router.post('/:id/proof/cancel', protect, admin, async (req, res) => {
     markEditorActivity(article, req.user);
     res.json(await article.save());
   } catch (error) {
-    console.error('Cancel proof error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    sendError(res, error, 'Cancel proof error');
   }
 });
 
 module.exports = router;
-module.exports.FIELD_LABELS = FIELD_LABELS;

@@ -17,13 +17,18 @@ const PUBLIC_AUTHOR_FIELDS = ['firstName', 'lastName', 'institution', 'city', 'c
 
 const pick = (obj, keys) => Object.fromEntries(keys.filter(k => obj[k] !== undefined).map(k => [k, obj[k]]));
 
-const toPublicArticle = (doc) => {
+// fullText adds the approved proofreading full text (single-article views only)
+const toPublicArticle = (doc, { fullText = false } = {}) => {
   const article = doc.toObject ? doc.toObject() : doc;
   return {
     ...pick(article, PUBLIC_ARTICLE_FIELDS),
+    ...(fullText && article.fullTextHtml ? { fullTextHtml: article.fullTextHtml } : {}),
     authors: (article.authors || []).map(a => (typeof a === 'string' ? a : pick(a, PUBLIC_AUTHOR_FIELDS))),
   };
 };
+
+// Lists leave out the large proofreading HTML; open a single article to get it
+const WITHOUT_FULL_TEXT = '-proofs.sourceHtml -proofs.authorHtml -fullTextHtml';
 
 // Admins, the submitting author and assigned reviewers may see the full record
 const canViewFullArticle = (user, article) => {
@@ -84,7 +89,7 @@ router.get('/next-number', protect, admin, async (req, res) => {
 // @access  Private
 router.get('/my-articles', protect, async (req, res) => {
   try {
-    const articles = await Article.find({ submittedBy: req.user._id });
+    const articles = await Article.find({ submittedBy: req.user._id }).select(WITHOUT_FULL_TEXT);
     res.json(articles);
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -96,7 +101,7 @@ router.get('/my-articles', protect, async (req, res) => {
 // @access  Private (Reviewer)
 router.get('/assigned', protect, async (req, res) => {
     try {
-        const articles = await Article.find({ 'reviewers.user': req.user._id });
+        const articles = await Article.find({ 'reviewers.user': req.user._id }).select(WITHOUT_FULL_TEXT);
         res.json(articles);
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -203,10 +208,10 @@ if (process.env.REDIS_URL) {
 router.get('/', optionalAuth, async (req, res) => {
   try {
     if (req.user && req.user.role === 'admin') {
-      const articles = await Article.find({}).sort({ createdAt: -1 });
+      const articles = await Article.find({}).select(WITHOUT_FULL_TEXT).sort({ createdAt: -1 });
       return res.json(articles);
     }
-    const articles = await Article.find({ status: 'published' }).sort({ createdAt: -1 });
+    const articles = await Article.find({ status: 'published' }).select(WITHOUT_FULL_TEXT).sort({ createdAt: -1 });
     res.json(articles.map(toPublicArticle));
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -234,7 +239,7 @@ router.get('/by-slug/:volume/:issue/:articleNumber', async (req, res) => {
     });
 
     if (article) {
-      res.json(toPublicArticle(article));
+      res.json(toPublicArticle(article, { fullText: true }));
     } else {
       res.status(404).json({ success: false, message: 'Article not found' });
     }
@@ -252,7 +257,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
     if (article && canViewFullArticle(req.user, article)) {
       res.json(article);
     } else if (article && article.status === 'published') {
-      res.json(toPublicArticle(article));
+      res.json(toPublicArticle(article, { fullText: true }));
     } else {
       // Unpublished articles look the same as missing ones to everyone else
       res.status(404).json({ success: false, message: 'Article not found' });

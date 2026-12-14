@@ -128,7 +128,7 @@ const startServer = () => new Promise((resolve, reject) => {
     r = await api(`/api/articles/${articleId}/revise`, { method: 'PUT', token, form: new FormData() });
     check('revision refused when none requested', r.status === 400);
     const proofForm = new FormData();
-    proofForm.append('items', JSON.stringify([{ field: 'title', instruction: 'CI' }]));
+    proofForm.append('items', JSON.stringify([{ instruction: 'CI' }]));
     r = await api(`/api/articles/${articleId}/proof`, { method: 'POST', token, form: proofForm });
     check('authors cannot send a proof', r.status === 401, `status ${r.status}`);
     r = await api(`/api/articles/${articleId}/proof`, { method: 'PUT', token, form: new FormData() });

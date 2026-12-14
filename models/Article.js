@@ -33,33 +33,29 @@ const revisionSchema = new mongoose.Schema({
   submittedAt: { type: Date, default: Date.now },
 }, { _id: false });
 
-// Final proofreading (see routes/proofRoutes.js). The editor lists points to fix; each
-// point unlocks exactly one part of the paper for the author to change.
-const PROOF_FIELDS = ['title', 'abstract', 'keywords', 'authors', 'funding', 'manuscript', 'other'];
-
+// Final proofreading (see routes/proofRoutes.js). The editor sends the full paper as HTML
+// (converted from the final Word file); the author edits it and returns it; the editor
+// accepts or rejects each tracked change and approves the result.
 const proofItemSchema = new mongoose.Schema({
-  field: { type: String, enum: PROOF_FIELDS, required: true },
   instruction: { type: String, required: true },
   requestedBy: { type: String, enum: ['editor', 'reviewer'], default: 'editor' },
   response: { type: String }, // the author's reply to this point
 });
 
-const proofChangeSchema = new mongoose.Schema({
-  field: { type: String },
-  before: { type: mongoose.Schema.Types.Mixed },
-  after: { type: mongoose.Schema.Types.Mixed },
-}, { _id: false });
-
 const proofSchema = new mongoose.Schema({
   number: { type: Number, required: true },
-  status: { type: String, enum: ['awaiting_author', 'returned', 'approved', 'cancelled'], default: 'awaiting_author' },
+  // superseded = the editor sent another round based on this one
+  status: { type: String, enum: ['awaiting_author', 'returned', 'approved', 'cancelled', 'superseded'], default: 'awaiting_author' },
   message: { type: String },        // note from the editor
-  proofFileUrl: { type: String },   // typeset proof for the author to check
   dueDate: { type: Date },
-  items: [proofItemSchema],
+  items: [proofItemSchema],         // optional points the editor or reviewers want checked
+  sourceFileUrl: { type: String },  // the Word file the proof was made from (first round)
+  sourceHtml: { type: String },     // the paper as sent to the author
+  authorHtml: { type: String },     // the author's edited paper (draft until returned)
+  draftSavedAt: { type: Date },
   authorNote: { type: String },
-  correctedManuscriptUrl: { type: String },
-  changes: [proofChangeSchema],     // what the author changed, for the editor to check
+  acceptedChanges: { type: Number },
+  rejectedChanges: { type: Number },
   sentBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   sentAt: { type: Date, default: Date.now },
   returnedAt: { type: Date },
@@ -179,6 +175,8 @@ const articleSchema = mongoose.Schema({
   },
   revisions: [revisionSchema],
   proofs: [proofSchema],
+  // Approved full text from proofreading, shown on the published article page (sanitized HTML)
+  fullTextHtml: { type: String },
   // Editor attention tracking (see utils/staleArticles.js)
   lastEditorViewAt: { type: Date },
   lastEditorViewBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
@@ -220,5 +218,4 @@ articleSchema.index({ submittedBy: 1 });
 const Article = mongoose.model('Article', articleSchema);
 
 module.exports = Article;
-module.exports.PROOF_FIELDS = PROOF_FIELDS;
 
