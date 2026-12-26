@@ -5,6 +5,9 @@
 //   node scripts/migrate-supabase-files.js --apply   # copies the files and updates the database
 //
 // Needs MONGO_URI, UPLOAD_DIR and PUBLIC_API_URL. Safe to run again: files already copied are skipped.
+// Covers article files, revision files, proofreading source files and posters. File names are
+// cleaned to letters, digits, dot, dash and underscore. At the end it reports every database
+// field that still points at Supabase.
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
@@ -16,6 +19,15 @@ const { UPLOAD_DIR } = require('../utils/storage');
 const APPLY = process.argv.includes('--apply');
 const PUBLIC_API_URL = (process.env.PUBLIC_API_URL || '').replace(/\/+$/, '');
 const SUPABASE_PATH = /^https:\/\/[^/]+\.supabase\.co\/storage\/v1\/object\/public\/[^/]+\/(.+)$/;
+const SUPABASE_ANY = /supabase\.co/i;
+
+// Keep the folder structure but make every segment safe on disk and in a URL
+const cleanSegment = (segment) => segment
+  .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/[^A-Za-z0-9._-]+/g, '_')
+  .replace(/^\.+/, '_')
+  .slice(0, 150) || '_';
+const cleanRelPath = (relPath) => relPath.split('/').filter(Boolean).map(cleanSegment).join('/');
 
 const stats = { found: 0, copied: 0, alreadyThere: 0, failed: 0 };
 
@@ -25,13 +37,24 @@ async function moveFile(url, label) {
   if (!m) return null;
   stats.found++;
 
-  const relPath = decodeURIComponent(m[1].split('?')[0]);
-  if (!/^[A-Za-z0-9._\/-]+$/.test(relPath) || relPath.split('/').includes('..')) {
-    console.warn(`SKIP  ${label}: unexpected file path ${relPath}`);
+  let decoded;
+  try {
+    decoded = decodeURIComponent(m[1].split('?')[0]);
+  } catch {
+    decoded = m[1].split('?')[0];
+  }
+  if (decoded.split('/').includes('..')) {
+    console.warn(`SKIP  ${label}: unexpected file path ${decoded}`);
     stats.failed++;
     return null;
   }
+  const relPath = cleanRelPath(decoded);
   const target = path.join(UPLOAD_DIR, relPath);
+  if (!target.startsWith(path.resolve(UPLOAD_DIR) + path.sep)) {
+    console.warn(`SKIP  ${label}: file path leaves the upload folder`);
+    stats.failed++;
+    return null;
+  }
   const newUrl = `${PUBLIC_API_URL}/uploads/${relPath}`;
 
   if (fs.existsSync(target)) {
@@ -43,7 +66,7 @@ async function moveFile(url, label) {
     return newUrl;
   }
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { redirect: 'error' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     await fs.promises.mkdir(path.dirname(target), { recursive: true });
@@ -80,6 +103,10 @@ async function moveFile(url, label) {
         if (newUrl) set[`revisions.${i}.${field}`] = newUrl;
       }
     }
+    for (const [i, p] of (a.proofs || []).entries()) {
+      const newUrl = await moveFile(p.sourceFileUrl, `${label} P${p.number} sourceFileUrl`);
+      if (newUrl) set[`proofs.${i}.sourceFileUrl`] = newUrl;
+    }
     if (APPLY && Object.keys(set).length) {
       await Article.updateOne({ _id: a._id }, { $set: set }, { timestamps: false });
     }
@@ -89,6 +116,29 @@ async function moveFile(url, label) {
   for (const p of posters) {
     const newUrl = await moveFile(p.imageUrl, `poster ${p._id}`);
     if (APPLY && newUrl) await Poster.updateOne({ _id: p._id }, { $set: { imageUrl: newUrl } }, { timestamps: false });
+  }
+
+  // Anything that still mentions Supabase (failed copies, or fields this script does not know)
+  const remaining = [];
+  const scan = (value, where) => {
+    if (typeof value === 'string') {
+      if (SUPABASE_ANY.test(value)) remaining.push(where);
+    } else if (Array.isArray(value)) {
+      value.forEach((v, i) => scan(v, `${where}[${i}]`));
+    } else if (value && typeof value === 'object' && !(value instanceof Date) && !value._bsontype) {
+      for (const [k, v] of Object.entries(value)) scan(v, where ? `${where}.${k}` : k);
+    }
+  };
+  for (const a of await Article.find({}).select('-proofs.sourceHtml -proofs.authorHtml -fullTextHtml').lean()) {
+    scan(a, `article ${a.manuscriptId || a._id}`);
+  }
+  for (const p of await Poster.find({}).lean()) scan(p, `poster ${p._id}`);
+  if (remaining.length) {
+    console.log(`\nStill pointing at Supabase${APPLY ? '' : ' (before applying)'}: ${remaining.length}`);
+    remaining.slice(0, 50).forEach(r => console.log(`  ${r}`));
+    if (remaining.length > 50) console.log(`  ...and ${remaining.length - 50} more`);
+  } else {
+    console.log('\nNo database fields point at Supabase any more.');
   }
 
   console.log(`\nSupabase files found: ${stats.found}, copied now: ${stats.copied}, already on server: ${stats.alreadyThere}, failed: ${stats.failed}`);

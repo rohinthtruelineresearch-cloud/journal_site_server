@@ -20,6 +20,9 @@ const { protect, admin } = require('../middleware/authMiddleware');
 const { saveFile } = require('../utils/storage');
 const sendEmail = require('../utils/sendEmail');
 const { convertDocxToHtml, sanitizePaperHtml, isEmptyHtml, MAX_HTML_LENGTH } = require('../utils/paperHtml');
+const { hasValidSignature, MAX_DOCUMENT_SIZE } = require('../utils/documentUpload');
+const { isValidObjectId } = require('../utils/validation');
+const { toAuthorArticle } = require('../utils/articleSerializers');
 
 const MAX_ITEMS = 30;
 const MAX_ROUNDS = 5;
@@ -28,7 +31,7 @@ const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingm
 // HTML travels as multipart fields: the app-wide JSON parser only accepts 100 KB
 const proofForm = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024, fieldSize: 3 * 1024 * 1024, files: 1 },
+  limits: { fileSize: MAX_DOCUMENT_SIZE, fieldSize: 3 * 1024 * 1024, files: 1 },
   fileFilter: (req, file, cb) => {
     const isDocx = path.extname(file.originalname).toLowerCase() === '.docx'
       && [DOCX_MIME, 'application/octet-stream', 'application/zip'].includes(file.mimetype);
@@ -40,7 +43,7 @@ const proofForm = multer({
 class ProofError extends Error {}
 
 const latestProof = (article) => (article.proofs && article.proofs.length ? article.proofs[article.proofs.length - 1] : null);
-const isSubmitter = (article, user) => article.submittedBy && article.submittedBy.toString() === user._id.toString();
+const isSubmitter = (article, user) => !!article.submittedBy && article.submittedBy.equals(user._id);
 const paperLabel = (article) => article.manuscriptId || 'Manuscript';
 const frontendUrl = () => (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const proofFolder = (article, number) => `proofs/${article.manuscriptId || article._id}/P${number}`;
@@ -64,7 +67,7 @@ const cleanPaperHtml = (raw, what) => {
 const withForm = (middleware) => (req, res, next) => middleware(req, res, (err) => {
   if (!err) return next();
   const message = err instanceof ProofError ? err.message
-    : err.code === 'LIMIT_FILE_SIZE' ? 'The file is larger than 50 MB'
+    : err.code === 'LIMIT_FILE_SIZE' ? `The file is larger than ${Math.round(MAX_DOCUMENT_SIZE / 1024 / 1024)} MB`
       : err.code === 'LIMIT_FIELD_VALUE' ? 'The paper is too large to send'
         : 'Could not read the upload';
   res.status(400).json({ success: false, message });
@@ -73,7 +76,7 @@ const withForm = (middleware) => (req, res, next) => middleware(req, res, (err) 
 const sendError = (res, error, label) => {
   if (error instanceof ProofError) return res.status(400).json({ success: false, message: error.message });
   console.error(`${label}:`, error);
-  res.status(500).json({ success: false, message: error.message });
+  res.status(500).json({ success: false, message: process.env.NODE_ENV === 'production' ? 'Server error' : error.message });
 };
 
 // Notifications and emails must never make the main action fail
@@ -105,6 +108,7 @@ const markEditorActivity = (article, user) => {
 // @access  Private/Admin
 router.post('/:id/proof', protect, admin, withForm(proofForm.single('sourceFile')), async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) return res.status(404).json({ success: false, message: 'Article not found' });
     const article = await Article.findById(req.params.id);
     if (!article) return res.status(404).json({ success: false, message: 'Article not found' });
 
@@ -145,6 +149,8 @@ router.post('/:id/proof', protect, admin, withForm(proofForm.single('sourceFile'
     let conversion = null;
 
     if (req.file) {
+      // A .docx is a ZIP file: reject anything else that was merely renamed
+      if (!hasValidSignature(req.file)) throw new ProofError('Please upload the final paper as a Word .docx file');
       const folder = proofFolder(article, number);
       try {
         conversion = await convertDocxToHtml(req.file.buffer, (file) => saveFile(file, `${folder}/images`, req));
@@ -210,7 +216,7 @@ router.post('/:id/proof', protect, admin, withForm(proofForm.single('sourceFile'
 
 // Loads the article and checks the caller may edit the open proof
 const loadOpenProofForAuthor = async (req, res) => {
-  const article = await Article.findById(req.params.id);
+  const article = isValidObjectId(req.params.id) ? await Article.findById(req.params.id) : null;
   if (!article) {
     res.status(404).json({ success: false, message: 'Article not found' });
     return null;
@@ -281,7 +287,7 @@ router.put('/:id/proof', protect, withForm(proofForm.none()), async (req, res) =
       link: '/admin',
     })));
 
-    res.json(updated);
+    res.json(toAuthorArticle(updated));
   } catch (error) {
     sendError(res, error, 'Return proof error');
   }
@@ -294,7 +300,7 @@ router.put('/:id/proof', protect, withForm(proofForm.none()), async (req, res) =
 // @access  Private/Admin
 router.post('/:id/proof/approve', protect, admin, withForm(proofForm.none()), async (req, res) => {
   try {
-    const article = await Article.findById(req.params.id);
+    const article = isValidObjectId(req.params.id) ? await Article.findById(req.params.id) : null;
     if (!article) return res.status(404).json({ success: false, message: 'Article not found' });
     const proof = latestProof(article);
     if (article.status !== 'proofreading' || !proof || proof.status !== 'returned') {
@@ -330,7 +336,7 @@ router.post('/:id/proof/approve', protect, admin, withForm(proofForm.none()), as
 // @access  Private/Admin
 router.post('/:id/proof/cancel', protect, admin, async (req, res) => {
   try {
-    const article = await Article.findById(req.params.id);
+    const article = isValidObjectId(req.params.id) ? await Article.findById(req.params.id) : null;
     if (!article) return res.status(404).json({ success: false, message: 'Article not found' });
     const proof = latestProof(article);
     if (article.status !== 'proofreading' || !proof || !['awaiting_author', 'returned'].includes(proof.status)) {

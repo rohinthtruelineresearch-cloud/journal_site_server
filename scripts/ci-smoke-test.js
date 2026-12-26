@@ -5,6 +5,7 @@
 // Never point MONGO_URI at the production database: this creates test users/articles.
 const { spawn } = require('child_process');
 const path = require('path');
+const { PDFDocument } = require('pdf-lib');
 
 const PORT = process.env.PORT || '5055';
 const BASE = `http://localhost:${PORT}`;
@@ -96,17 +97,55 @@ const startServer = () => new Promise((resolve, reject) => {
 
     // Submit an article as multipart (like the submit page) with a manuscript file
     const pdfBytes = Buffer.from('%PDF-1.4\n% CI smoke test manuscript\n%%EOF\n');
-    const form = new FormData();
-    form.append('title', 'CI smoke test article');
-    form.append('abstract', 'Created by the CI smoke test.');
-    form.append('authors', JSON.stringify([{ firstName: 'CI', lastName: 'Author', email }]));
-    form.append('manuscript', new Blob([pdfBytes], { type: 'application/pdf' }), 'ci manuscript.pdf');
-    r = await api('/api/articles', { method: 'POST', token, form });
+    const reviewer = (n, overrides = {}) => ({
+      name: `Reviewer ${n}`, email: `reviewer${n}@university-${n}.edu`, phone: `+91 98765 4321${n}`,
+      designation: 'Professor', department: 'Computer Science', college: '',
+      university: n === 1 ? 'CI Smoke University' : '', institution: n === 1 ? '' : `Institute ${n}`,
+      expertise: 'Machine learning', country: 'India', ...overrides,
+    });
+    const submission = (overrides = {}, file = { bytes: pdfBytes, name: 'ci manuscript.pdf' }) => {
+      const fields = {
+        title: 'CI smoke test article',
+        abstract: 'Created by the CI smoke test.',
+        keywords: JSON.stringify(['testing', 'automation']),
+        authors: JSON.stringify([{ firstName: 'CI', lastName: 'Author', email, institution: 'CI Smoke College' }]),
+        suggestedReviewers: JSON.stringify([reviewer(1), reviewer(2)]),
+        opposedReviewers: JSON.stringify([]),
+        coverLetterText: 'Dear Editor,\nPlease consider this CI paper.',
+        wantsReviewerRole: 'true',
+        ...overrides,
+      };
+      const f = new FormData();
+      for (const [k, v] of Object.entries(fields)) f.append(k, v);
+      f.append('manuscript', new Blob([file.bytes], { type: 'application/pdf' }), file.name);
+      return f;
+    };
+
+    // The server repeats the submit page's checks
+    r = await api('/api/articles', { method: 'POST', token, form: submission({ suggestedReviewers: JSON.stringify([reviewer(1)]) }) });
+    check('submission needs at least 2 suggested reviewers', r.status === 400, `status ${r.status}`);
+    r = await api('/api/articles', { method: 'POST', token, form: submission({ suggestedReviewers: JSON.stringify([reviewer(1), reviewer(2, { phone: '12-34' })]) }) });
+    check('reviewer phone numbers must be 7-15 digits', r.status === 400, `status ${r.status}`);
+    r = await api('/api/articles', { method: 'POST', token, form: submission({ suggestedReviewers: JSON.stringify([reviewer(1), reviewer(2, { name: 'Reviewer 1' })]) }) });
+    check('suggested reviewers must be different people', r.status === 400, `status ${r.status}`);
+    r = await api('/api/articles', { method: 'POST', token, form: submission({ suggestedReviewers: JSON.stringify([reviewer(1), reviewer(2, { email })]) }) });
+    check('an author cannot be a suggested reviewer', r.status === 400, `status ${r.status}`);
+    r = await api('/api/articles', { method: 'POST', token, form: submission({}, { bytes: Buffer.from('<html><script>alert(1)</script></html>'), name: 'fake.pdf' }) });
+    check('a renamed non-PDF file is rejected', r.status === 400, `status ${r.status}`);
+
+    r = await api('/api/articles', { method: 'POST', token, form: submission() });
+    const submitted = r;
     const articleId = r.data && r.data._id;
-    check('submit article', r.status === 201 && /^AJSE-\d{4}-\d{4}/.test(r.data.manuscriptId || ''), r.data.manuscriptId);
+    check('submit article', r.status === 201 && /^JAIEID-\d{4}-\d{4}/.test(r.data.manuscriptId || ''), r.data.manuscriptId || JSON.stringify(r.data));
+    check('typed cover letter is saved', r.status === 201 && /Please consider this CI paper/.test(r.data.coverLetterText || ''));
+    r = await api('/api/users/profile', { token });
+    check('volunteering to review does not change the account role', r.status === 200 && r.data.role === 'author', r.data.role);
+    r = await api('/api/institutions?q=ci%20smoke&limit=20');
+    const names = Array.isArray(r.data) ? r.data.map(i => i.name) : [];
+    check('submitted institutions are saved for the search list', names.includes('CI Smoke University') && names.includes('CI Smoke College'), names.join(', '));
 
     // The manuscript is stored on the server's disk and served back from /uploads
-    const fileUrl = r.data && r.data.manuscriptUrl;
+    const fileUrl = submitted.data && submitted.data.manuscriptUrl;
     check('manuscript saved to server storage', typeof fileUrl === 'string' && fileUrl.startsWith(`${BASE}/uploads/manuscripts/`), fileUrl);
     if (fileUrl) {
       const fileRes = await fetch(fileUrl);
@@ -133,6 +172,28 @@ const startServer = () => new Promise((resolve, reject) => {
     check('authors cannot send a proof', r.status === 401, `status ${r.status}`);
     r = await api(`/api/articles/${articleId}/proof`, { method: 'PUT', token, form: new FormData() });
     check('proof return refused when no proof was sent', r.status === 400, `status ${r.status}`);
+
+    // PDF proof on the submit page: signed-in users only
+    const previewPdf = await PDFDocument.create();
+    previewPdf.addPage().drawText('CI manuscript');
+    const previewBytes = await previewPdf.save();
+    const previewForm = () => {
+      const f = new FormData();
+      f.append('manuscript', new Blob([previewBytes], { type: 'application/pdf' }), 'manuscript.pdf');
+      f.append('coverLetterText', 'Typed cover letter');
+      return f;
+    };
+    r = await api('/api/merge-preview', { method: 'POST', form: previewForm() });
+    check('merge preview requires login', r.status === 401, `status ${r.status}`);
+    const preview = await fetch(`${BASE}/api/merge-preview`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: previewForm() });
+    const previewBody = Buffer.from(await preview.arrayBuffer());
+    check('merge preview builds a PDF with the typed cover letter', preview.status === 200 && previewBody.subarray(0, 5).toString() === '%PDF-', `status ${preview.status}`);
+
+    // Password reset never reveals whether an account exists, and needs a valid link
+    r = await api('/api/users/forgotpassword', { method: 'POST', json: { email: `nobody-${Date.now()}@example.com` } });
+    check('forgot password does not reveal unknown emails', r.status === 200, `status ${r.status}`);
+    r = await api(`/api/users/resetpassword/${'0'.repeat(40)}`, { method: 'PUT', json: { password: 'NewPass#2026a' } });
+    check('invalid reset link is rejected', r.status === 400, `status ${r.status}`);
 
     // Google sign-in code exchange rejects bad codes
     r = await api('/api/users/auth/exchange', { method: 'POST', json: { code: 'not-a-real-code' } });

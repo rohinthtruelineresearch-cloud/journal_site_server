@@ -3,17 +3,23 @@ const router = express.Router();
 const Issue = require('../models/Issue');
 const { protect, admin } = require('../middleware/authMiddleware');
 
-// Test route to verify mounting
-router.get('/test', (req, res) => res.send('Issue Routes Working'));
+const serverError = (res, error) => {
+  console.error('Issue route error:', error);
+  res.status(500).json({ success: false, message: process.env.NODE_ENV === 'production' ? 'Server error' : error.message });
+};
+const toPositiveInt = (v) => {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 && n < 100000 ? n : null;
+};
 
 // @desc    Get next issue number for a volume
 // @route   GET /api/issues/next-number/:volume
 // @access  Private (Admin)
 router.get('/next-number/:volume', protect, admin, async (req, res) => {
-  console.log("Next number requested for volume:", req.params.volume);
   try {
-    const volume = parseInt(req.params.volume);
-    
+    const volume = toPositiveInt(req.params.volume);
+    if (!volume) return res.status(400).json({ success: false, message: 'Invalid volume number' });
+
     // Find the issue with the highest number for this volume
     const lastIssue = await Issue.findOne({ volume }).sort({ issue: -1 });
     
@@ -21,7 +27,7 @@ router.get('/next-number/:volume', protect, admin, async (req, res) => {
     
     res.json({ nextIssueNumber });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -29,10 +35,18 @@ router.get('/next-number/:volume', protect, admin, async (req, res) => {
 // @route   POST /api/issues/publish
 // @access  Private (Admin)
 router.post('/publish', protect, admin, async (req, res) => {
-    const { volume, issue: requestedIssue, title, description, publishedMonth } = req.body;
+    const volume = toPositiveInt(req.body.volume);
+    const requestedIssue = req.body.issue === undefined || req.body.issue === '' ? null : toPositiveInt(req.body.issue);
+    const title = typeof req.body.title === 'string' ? req.body.title.trim().slice(0, 200) : '';
+    const description = typeof req.body.description === 'string' ? req.body.description.trim().slice(0, 5000) : undefined;
+    const publishedMonth = typeof req.body.publishedMonth === 'string' && /^\d{4}-\d{2}$/.test(req.body.publishedMonth)
+        ? req.body.publishedMonth : null;
 
     if (!volume) {
         return res.status(400).json({ success: false, message: "Volume number is required" });
+    }
+    if (req.body.issue !== undefined && req.body.issue !== '' && !requestedIssue) {
+        return res.status(400).json({ success: false, message: "Invalid issue number" });
     }
 
     try {
@@ -64,7 +78,7 @@ router.post('/publish', protect, admin, async (req, res) => {
             issue: issueNumber,
             title: title || `Volume ${volume}, Issue ${issueNumber}`,
             description,
-            type: req.body.type || 'regular',
+            type: ['regular', 'special'].includes(req.body.type) ? req.body.type : 'regular',
             publicationDate: pubDate
         });
 
@@ -72,10 +86,10 @@ router.post('/publish', protect, admin, async (req, res) => {
     } catch (error) {
         if (error.code === 11000) {
              // Race condition caught
-             const existing = await Issue.findOne({ volume, issue: req.body.issue }); 
+ const existing = await Issue.findOne({ volume, issue: requestedIssue });
              return res.status(200).json(existing);
         } else {
-            res.status(500).json({ success: false, message: error.message });
+            serverError(res, error);
         }
     }
 });
@@ -87,17 +101,14 @@ router.get('/', async (req, res) => {
     try {
         const { type } = req.query;
         const query = { isPublished: true };
-        
-        if (type) {
+        if (typeof type === 'string' && type) {
             query.type = type;
         }
-        
-        console.log(`GET /issues - Query:`, JSON.stringify(query));
 
         const issues = await Issue.find(query).sort({ volume: -1, issue: -1 });
         res.json(issues);
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error);
     }
 });
 

@@ -8,28 +8,30 @@ const sendEmail = async (options) => {
     console.log('========================================');
     console.log(`To: ${options.email}`);
     console.log(`Subject: ${options.subject}`);
-    console.log(`Message: \n${options.message}`);
+    // Messages can contain one-time links (password resets): only print them in development
+    if (process.env.NODE_ENV === 'development') console.log(`Message: \n${options.message}`);
     console.log('========================================');
     console.log('NOTE: Real email was not sent because SMTP credentials are missing.');
     console.log('      This is expected behavior in development.');
     return; // Simulate success
   }
 
+  const port = Number(process.env.SMTP_PORT) || 587;
+  // TLS certificates are always verified (no rejectUnauthorized: false). Port 465 uses
+  // TLS from the start; other ports must upgrade with STARTTLS before sending.
   const transporter = nodemailer.createTransport({
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: process.env.SMTP_PORT || 587,
-    secure: false, // true for 465, false for other ports
+    port,
+    secure: port === 465,
+    requireTLS: port !== 465,
     auth: {
       user: process.env.SMTP_EMAIL,
       pass: process.env.SMTP_PASSWORD,
     },
-    tls: {
-       rejectUnauthorized: false
-    }
   });
 
   const message = {
-    from: `${process.env.FROM_NAME || 'Journal Support'} <${process.env.FROM_EMAIL || 'noreply@journal.com'}>`, 
+    from: `${process.env.FROM_NAME || 'JAIEID Editorial Office'} <${process.env.FROM_EMAIL || process.env.SMTP_EMAIL}>`,
     to: options.email,
     subject: options.subject,
     text: options.message,

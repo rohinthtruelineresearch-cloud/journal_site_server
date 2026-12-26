@@ -25,7 +25,7 @@ const publicBaseUrl = (req) => {
 /**
  * Save an uploaded file (multer memoryStorage) and return its public URL.
  * @param {object} file   multer file with buffer and originalname
- * @param {string} folder e.g. 'manuscripts' or 'revisions/JAEID-001/R1'
+ * @param {string} folder e.g. 'manuscripts' or 'revisions/JAIEID-2026-0001/R1'
  * @param {object} req    the Express request (used to build the URL when PUBLIC_API_URL is unset)
  */
 const saveFile = async (file, folder, req) => {

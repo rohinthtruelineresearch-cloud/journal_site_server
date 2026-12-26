@@ -1,3 +1,30 @@
 node_modules
+
+# Secrets and local configuration
 .env
+.env.*
+!.env.example
 client_secret_*.json
+*.pem
+*.key
+
+# Database dumps and backups (articles.json / articles_dump.json are already tracked)
+backups/
+dumps/
+*.bson
+*.archive
+*.gz
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+
+# Files uploaded while running locally. The files already in uploads/ stay tracked
+# (uploads/dummy.pdf is used by the smoke test); new local uploads are not committed.
+uploads/*
+!uploads/.gitkeep
+
+# OS / editor
+.DS_Store
+Thumbs.db

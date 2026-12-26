@@ -196,14 +196,14 @@ articleSchema.pre('save', async function() {
             $lt: new Date(year + 1, 0, 1)
         }
     });
-    // Format: AJSE-2025-0001
-    this.manuscriptId = `AJSE-${year}-${(count + 1).toString().padStart(4, '0')}`;
+    // Format: JAIEID-2026-0001 (papers submitted before the rebrand keep their AJSE- IDs)
+    this.manuscriptId = `JAIEID-${year}-${(count + 1).toString().padStart(4, '0')}`;
     
     // Check for collisions just in case (though highly unlikely with sequential count in same year)
     let collision = await mongoose.model('Article').findOne({ manuscriptId: this.manuscriptId });
     while (collision) {
         const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-        this.manuscriptId = `AJSE-${year}-${(count + 1).toString().padStart(4, '0')}-${randomSuffix}`;
+        this.manuscriptId = `JAIEID-${year}-${(count + 1).toString().padStart(4, '0')}-${randomSuffix}`;
         collision = await mongoose.model('Article').findOne({ manuscriptId: this.manuscriptId });
     }
   }

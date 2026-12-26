@@ -5,57 +5,69 @@ const Notification = require('../models/Notification');
 const User = require('../models/User');
 const { protect, admin, optionalAuth } = require('../middleware/authMiddleware');
 
-// ---- Public vs. full article data ----
-// Visitors only ever receive published articles, and only these fields.
-// Emails, reviewers, comments, manuscripts and revision history stay private.
-const PUBLIC_ARTICLE_FIELDS = [
-  '_id', 'title', 'abstract', 'keywords', 'paperType', 'content', 'issue', 'articleNumber',
-  'doi', 'pdfUrl', 'status', 'publishedDate', 'hasFunding', 'funders',
-  'wasConferenceAccepted', 'conferenceName', 'createdAt', 'updatedAt',
-];
-const PUBLIC_AUTHOR_FIELDS = ['firstName', 'lastName', 'institution', 'city', 'country', 'orcid', 'isCorresponding', 'order', 'authorRole'];
-
-const pick = (obj, keys) => Object.fromEntries(keys.filter(k => obj[k] !== undefined).map(k => [k, obj[k]]));
-
-// fullText adds the approved proofreading full text (single-article views only)
-const toPublicArticle = (doc, { fullText = false } = {}) => {
-  const article = doc.toObject ? doc.toObject() : doc;
-  return {
-    ...pick(article, PUBLIC_ARTICLE_FIELDS),
-    ...(fullText && article.fullTextHtml ? { fullTextHtml: article.fullTextHtml } : {}),
-    authors: (article.authors || []).map(a => (typeof a === 'string' ? a : pick(a, PUBLIC_AUTHOR_FIELDS))),
-  };
-};
+const Institution = require('../models/Institution');
+const {
+  toPublicArticle, toAuthorArticle, toReviewerArticle, serializeArticle,
+} = require('../utils/articleSerializers');
+const { validateSubmission } = require('../utils/submissionValidation');
+const { isValidObjectId, isValidEmail, normalizeEmail, sameId, cleanString } = require('../utils/validation');
 
 // Lists leave out the large proofreading HTML; open a single article to get it
 const WITHOUT_FULL_TEXT = '-proofs.sourceHtml -proofs.authorHtml -fullTextHtml';
 
-// Admins, the submitting author and assigned reviewers may see the full record
-const canViewFullArticle = (user, article) => {
-  if (!user) return false;
-  const userId = user._id.toString();
-  return user.role === 'admin'
-    || (article.submittedBy && article.submittedBy.toString() === userId)
-    || (article.reviewers || []).some(r => r.user && r.user.toString() === userId);
+// Never send internal error details to the browser in production
+const serverError = (res, error, label = 'Article route error') => {
+  console.error(`${label}:`, error);
+  res.status(500).json({
+    success: false,
+    message: process.env.NODE_ENV === 'production' ? 'Server error' : error.message,
+  });
 };
+const notFound = (res) => res.status(404).json({ success: false, message: 'Article not found' });
+
+// Loads an article by its id; sends 404 for malformed or unknown ids
+const loadArticle = async (req, res) => {
+  if (!isValidObjectId(req.params.id)) { notFound(res); return null; }
+  const article = await Article.findById(req.params.id);
+  if (!article) { notFound(res); return null; }
+  return article;
+};
+
+const SITE_URL = () => (process.env.SITE_URL || process.env.FRONTEND_URL || 'https://www.jaieid.com').replace(/\/+$/, '');
+const API_URL = () => (process.env.PUBLIC_API_URL || 'https://api.jaeid.trueline.dpdns.org').replace(/\/+$/, '');
+
 const { saveFile } = require('../utils/storage');
-const upload = require('../utils/documentUpload');
+const {
+  createDocumentUpload, handleUpload, assertValidDocuments, UploadError, MAX_DOCUMENT_SIZE, MAX_SUBMISSION_SIZE,
+} = require('../utils/documentUpload');
+
+// New submissions: 15 MB per file; a typed cover letter may also arrive as a .txt file
+const submissionUpload = handleUpload(createDocumentUpload({
+  maxSize: MAX_SUBMISSION_SIZE, maxFiles: 2, textFields: ['coverLetter'],
+}).fields([{ name: 'manuscript', maxCount: 1 }, { name: 'coverLetter', maxCount: 1 }]), { maxSize: MAX_SUBMISSION_SIZE });
+// Revisions: 25 MB per file
+const revisionUpload = handleUpload(createDocumentUpload({ maxSize: MAX_DOCUMENT_SIZE, maxFiles: 2 })
+  .fields([{ name: 'manuscript', maxCount: 1 }, { name: 'responseLetter', maxCount: 1 }]), { maxSize: MAX_DOCUMENT_SIZE });
+// Final published PDF: PDF only
+const finalPdfUpload = handleUpload(createDocumentUpload({ maxSize: MAX_DOCUMENT_SIZE, maxFiles: 1, extensions: ['.pdf'] })
+  .single('pdf'), { maxSize: MAX_DOCUMENT_SIZE });
 
 
 
 // @desc    Upload PDF
 // @route   POST /api/articles/upload
 // @access  Private/Admin
-router.post('/upload', protect, admin, upload.single('pdf'), async (req, res) => {
+router.post('/upload', protect, admin, finalPdfUpload, async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ message: 'No file uploaded' });
     }
+    assertValidDocuments(req);
     const publicUrl = await saveFile(req.file, 'final-pdfs', req);
     res.send(publicUrl);
   } catch (error) {
-    console.error('File upload error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    if (error instanceof UploadError) return res.status(400).json({ success: false, message: error.message });
+    serverError(res, error, 'File upload error');
   }
 });
 
@@ -68,10 +80,10 @@ router.get('/next-number', protect, admin, async (req, res) => {
         const { query } = req;
         // Construct the issue string to match how we save it, e.g. "Vol 1, Issue 2"
         // The frontend sends volume=1, issue=2
-        let issueString = `Vol ${query.volume}, Issue ${query.issue}`;
-        
-        if (query.title) {
-            issueString = query.title;
+        let issueString = `Vol ${parseInt(query.volume, 10) || 0}, Issue ${parseInt(query.issue, 10) || 0}`;
+
+        if (typeof query.title === 'string' && query.title.trim()) {
+            issueString = query.title.trim().slice(0, 200);
         }
         
         // Count articles with this issue string
@@ -80,7 +92,7 @@ router.get('/next-number', protect, admin, async (req, res) => {
         
         res.json({ nextArticleNumber: nextNumber });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error);
     }
 });
 
@@ -89,10 +101,10 @@ router.get('/next-number', protect, admin, async (req, res) => {
 // @access  Private
 router.get('/my-articles', protect, async (req, res) => {
   try {
-    const articles = await Article.find({ submittedBy: req.user._id }).select(WITHOUT_FULL_TEXT);
-    res.json(articles);
+    const articles = await Article.find({ submittedBy: req.user._id }).select(WITHOUT_FULL_TEXT).sort({ createdAt: -1 });
+    res.json(articles.map(toAuthorArticle));
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -101,10 +113,11 @@ router.get('/my-articles', protect, async (req, res) => {
 // @access  Private (Reviewer)
 router.get('/assigned', protect, async (req, res) => {
     try {
-        const articles = await Article.find({ 'reviewers.user': req.user._id }).select(WITHOUT_FULL_TEXT);
-        res.json(articles);
+        const articles = await Article.find({ 'reviewers.user': req.user._id }).select(WITHOUT_FULL_TEXT).sort({ createdAt: -1 });
+        // Double-blind: reviewers never receive author identities or other reviewers
+        res.json(articles.map(a => toReviewerArticle(a, req.user)));
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error);
     }
 });
 
@@ -120,7 +133,7 @@ router.get('/stats', protect, admin, async (req, res) => {
         
         res.json({ total, pending, published, rejected });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error);
     }
 });
 
@@ -154,7 +167,7 @@ router.get('/attention', protect, admin, async (req, res) => {
       })),
     });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -165,7 +178,7 @@ router.post('/attention/check', protect, admin, async (req, res) => {
   try {
     res.json(await checkStaleArticles());
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -174,6 +187,7 @@ router.post('/attention/check', protect, admin, async (req, res) => {
 // @access  Private/Admin
 router.post('/:id/viewed', protect, admin, async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) return notFound(res);
     // timestamps:false so viewing doesn't change updatedAt
     const result = await Article.updateOne(
       { _id: req.params.id },
@@ -185,22 +199,9 @@ router.post('/:id/viewed', protect, admin, async (req, res) => {
     }
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
-
-const Redis = require('ioredis');
-let redisClient;
-
-if (process.env.REDIS_URL) {
-  redisClient = new Redis(process.env.REDIS_URL);
-  redisClient.on('error', (err) => console.error('Redis Client Error', err));
-}
-
-// Helper to get from cache or db - Removed
-// const getOrSetCache = async (key, cb) => { ... }
-
-// ... (other imports stay same, assume file continues) ...
 
 // @desc    Get articles
 // @route   GET /api/articles
@@ -214,7 +215,7 @@ router.get('/', optionalAuth, async (req, res) => {
     const articles = await Article.find({ status: 'published' }).select(WITHOUT_FULL_TEXT).sort({ createdAt: -1 });
     res.json(articles.map(toPublicArticle));
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -226,9 +227,10 @@ router.get('/by-slug/:volume/:issue/:articleNumber', async (req, res) => {
     const { volume, issue, articleNumber } = req.params;
     
     // Parse volume1 -> 1, issue1 -> 1, article1 -> 1
-    const volNum = volume.replace(/\D/g, '');
-    const issueNum = issue.replace(/\D/g, '');
-    const artNum = articleNumber.replace(/\D/g, '');
+    const volNum = volume.replace(/\D/g, '').slice(0, 6);
+    const issueNum = issue.replace(/\D/g, '').slice(0, 6);
+    const artNum = articleNumber.replace(/\D/g, '').slice(0, 6);
+    if (!volNum || !issueNum || !artNum) return notFound(res);
 
     const issueString = `Vol ${volNum}, Issue ${issueNum}`;
     
@@ -244,7 +246,7 @@ router.get('/by-slug/:volume/:issue/:articleNumber', async (req, res) => {
       res.status(404).json({ success: false, message: 'Article not found' });
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -252,99 +254,100 @@ router.get('/by-slug/:volume/:issue/:articleNumber', async (req, res) => {
 // @access  Public (published only, public fields) / admin, submitting author, assigned reviewers (full)
 router.get('/:id', optionalAuth, async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) return notFound(res);
     const article = await Article.findById(req.params.id);
-
-    if (article && canViewFullArticle(req.user, article)) {
-      res.json(article);
-    } else if (article && article.status === 'published') {
-      res.json(toPublicArticle(article, { fullText: true }));
-    } else {
-      // Unpublished articles look the same as missing ones to everyone else
-      res.status(404).json({ success: false, message: 'Article not found' });
-    }
+    // Each role gets its own view; unpublished articles look missing to everyone else
+    const body = serializeArticle(article, req.user);
+    if (!body) return notFound(res);
+    res.json(body);
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
 
 
-// Helper to clear cache
-// Helper to clear cache - Removed
-// const clearCache = async (key) => { ... }
-
 // @desc    Create a new article
 // @route   POST /api/articles
 // @access  Private
-router.post('/', protect, upload.fields([{ name: 'manuscript', maxCount: 1 }, { name: 'coverLetter', maxCount: 1 }]), async (req, res) => {
-  const { 
-    title, 
-    abstract, 
-    authors, 
-    content,
-    paperType,
-    keywords,
-    suggestedReviewers,
-    opposedReviewers,
-    hasFunding,
-    funders,
-    wasConferenceAccepted,
-    conferenceName,
-    wantsReviewerRole 
-  } = req.body;
-
+router.post('/', protect, submissionUpload, async (req, res) => {
   try {
-    // Upgrade user to reviewer if requested
-    if (wantsReviewerRole === 'true' && req.user.role === 'author') {
-        req.user.role = 'reviewer';
-        await req.user.save();
+    const { errors, data } = validateSubmission(req.body);
+
+    const manuscriptFile = req.files && req.files.manuscript && req.files.manuscript[0];
+    const coverLetterFile = req.files && req.files.coverLetter && req.files.coverLetter[0];
+    if (!manuscriptFile) errors.push('Please upload the main document (PDF or Word)');
+    if (errors.length) {
+      return res.status(400).json({ success: false, message: errors[0], errors });
     }
+    // The file contents must match their names (no renamed executables or web pages)
+    assertValidDocuments(req, { textFields: ['coverLetter'] });
 
-    // Parse JSON strings safely
-    const parseJSON = (str) => {
-      try {
-        return str ? JSON.parse(str) : [];
-      } catch {
-        return [];
-      }
-    };
-
-    let manuscriptUrl = null;
+    // A typed cover letter is stored as text. (Older versions of the submit page sent it
+    // as a .txt file; that is read into the text field instead of being stored as a file.)
+    let { coverLetterText } = data;
     let coverLetterUrl = null;
-
-    if (req.files['manuscript']) {
-      manuscriptUrl = await saveFile(req.files['manuscript'][0], 'manuscripts', req);
+    if (coverLetterFile && /\.txt$/i.test(coverLetterFile.originalname)) {
+      if (!coverLetterText) coverLetterText = coverLetterFile.buffer.toString('utf8').trim().slice(0, 32768);
+    } else if (coverLetterFile) {
+      coverLetterUrl = await saveFile(coverLetterFile, 'cover-letters', req);
     }
-
-    if (req.files['coverLetter']) {
-      coverLetterUrl = await saveFile(req.files['coverLetter'][0], 'cover-letters', req);
-    }
+    const manuscriptUrl = await saveFile(manuscriptFile, 'manuscripts', req);
 
     const article = await Article.create({
-      title,
-      abstract,
-      paperType: paperType || 'regular',
-      authors: parseJSON(authors),
-      keywords: parseJSON(keywords),
-      suggestedReviewers: parseJSON(suggestedReviewers),
-      opposedReviewers: parseJSON(opposedReviewers),
-      hasFunding: hasFunding === 'true',
-      funders: parseJSON(funders),
-      wasConferenceAccepted: wasConferenceAccepted === 'true',
-      conferenceName: conferenceName || '',
-      content: content || '',
+      ...data,
+      coverLetterText,
       submittedBy: req.user._id,
       manuscriptUrl,
       coverLetterUrl,
       status: 'submitted',
     });
+    console.log('Article created:', article._id, 'by user:', req.user._id.toString());
 
-    
-    console.log('Article created:', article._id, 'by user:', req.user._id);
-    res.status(201).json(article);
+    // Remember the colleges / universities / affiliations for the searchable lists.
+    // Failures here must never fail the submission.
+    try {
+      const names = [
+        ...data.authors.map(a => [a.institution, 'affiliation']),
+        ...data.suggestedReviewers.flatMap(r => [[r.college, 'college'], [r.university, 'university'], [r.institution, 'affiliation']]),
+        ...data.opposedReviewers.map(r => [r.institution, 'affiliation']),
+      ].filter(([name]) => name);
+      const seen = new Set();
+      for (const [name, type] of names) {
+        const key = `${name.toLowerCase()}|${type}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        await Institution.upsertByName(name, { type, createdBy: req.user._id, countUse: true });
+      }
+    } catch (instError) {
+      console.error('Failed to save institutions:', instError.message);
+    }
+
+    // Accounts are never upgraded from the submission form: an author who volunteers to
+    // review is reported to the editors, who decide whether to grant the reviewer role.
+    if ((req.body.wantsReviewerRole === 'true' || req.body.wantsReviewerRole === true) && req.user.role === 'author') {
+      try {
+        const admins = await User.find({ role: 'admin' }).select('_id');
+        if (admins.length) {
+          await Notification.insertMany(admins.map(a => ({
+            title: 'Author volunteered to review',
+            message: `${req.user.name} (${req.user.email}) offered to become a reviewer when submitting ${article.manuscriptId}. Grant the reviewer role in the Users list if appropriate.`,
+            type: 'info',
+            recipient: a._id,
+            createdBy: req.user._id,
+            link: '/admin',
+          })));
+        }
+      } catch (notifError) {
+        console.error('Failed to notify admins about reviewer volunteer:', notifError.message);
+      }
+    }
+
+    res.status(201).json(toAuthorArticle(article));
   } catch (error) {
-    console.error('Article creation error:', error);
-    res.status(400).json({ success: false, message: error.message });
+    if (error instanceof UploadError) return res.status(400).json({ success: false, message: error.message });
+    if (error && error.name === 'ValidationError') return res.status(400).json({ success: false, message: 'Some submission details are invalid' });
+    serverError(res, error, 'Article creation error');
   }
 });
 
@@ -352,14 +355,12 @@ router.post('/', protect, upload.fields([{ name: 'manuscript', maxCount: 1 }, { 
 // @route   PUT /api/articles/:id/revise
 // @access  Private (submitting author, only while status is revision_required)
 // Author details are locked: this route never reads `authors` from the request.
-router.put('/:id/revise', protect, upload.fields([{ name: 'manuscript', maxCount: 1 }, { name: 'responseLetter', maxCount: 1 }]), async (req, res) => {
+router.put('/:id/revise', protect, revisionUpload, async (req, res) => {
   try {
-    const article = await Article.findById(req.params.id);
-    if (!article) {
-      return res.status(404).json({ success: false, message: 'Article not found' });
-    }
+    const article = await loadArticle(req, res);
+    if (!article) return;
 
-    if (!article.submittedBy || article.submittedBy.toString() !== req.user._id.toString()) {
+    if (!article.submittedBy || !article.submittedBy.equals(req.user._id)) {
       return res.status(403).json({ success: false, message: 'Only the submitting author can revise this manuscript' });
     }
 
@@ -377,6 +378,7 @@ router.put('/:id/revise', protect, upload.fields([{ name: 'manuscript', maxCount
     if (!responseText && !responseFile) {
       return res.status(400).json({ success: false, message: 'Please provide a response to the reviewers (text or file)' });
     }
+    assertValidDocuments(req);
 
     const revisionNumber = (article.revisionNumber || 0) + 1;
     const folder = `revisions/${article.manuscriptId || article._id}/R${revisionNumber}`;
@@ -411,7 +413,7 @@ router.put('/:id/revise', protect, upload.fields([{ name: 'manuscript', maxCount
       number: revisionNumber,
       manuscriptUrl,
       responseLetterUrl,
-      responseText,
+      responseText: responseText.slice(0, 32768),
       editorComments: article.reviewerComments,
       previousReviews,
     });
@@ -420,16 +422,16 @@ router.put('/:id/revise', protect, upload.fields([{ name: 'manuscript', maxCount
 
     // Title, abstract and keywords may be updated in a revision; authors may not.
     if (typeof req.body.title === 'string' && req.body.title.trim()) {
-      article.title = req.body.title.trim();
+      article.title = req.body.title.trim().slice(0, 500);
     }
     if (typeof req.body.abstract === 'string' && req.body.abstract.trim()) {
-      article.abstract = req.body.abstract.trim();
+      article.abstract = req.body.abstract.trim().slice(0, 5000);
     }
     if (req.body.keywords) {
       try {
         const keywords = JSON.parse(req.body.keywords);
         if (Array.isArray(keywords)) {
-          article.keywords = keywords.map(k => String(k).trim()).filter(Boolean);
+          article.keywords = keywords.map(k => String(k).trim().slice(0, 100)).filter(Boolean).slice(0, 6);
         }
       } catch {
         // Ignore malformed keywords and keep the existing ones
@@ -471,10 +473,10 @@ router.put('/:id/revise', protect, upload.fields([{ name: 'manuscript', maxCount
       console.error('Failed to create revision notifications:', notifError);
     }
 
-    res.json(updatedArticle);
+    res.json(toAuthorArticle(updatedArticle));
   } catch (error) {
-    console.error('Revision submission error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    if (error instanceof UploadError) return res.status(400).json({ success: false, message: error.message });
+    serverError(res, error, 'Revision submission error');
   }
 });
 
@@ -484,49 +486,58 @@ router.put('/:id/revise', protect, upload.fields([{ name: 'manuscript', maxCount
 router.put('/:id/assign', protect, admin, async (req, res) => {
     const { reviewerId } = req.body;
     try {
-        const article = await Article.findById(req.params.id);
-
-        if (article) {
-            // Initialize array if undefined (backward compatibility)
-            if (!article.reviewers) article.reviewers = [];
-
-            // Check if already assigned
-            const alreadyAssigned = article.reviewers.find(r => r.user && r.user.toString() === reviewerId.toString());
-            if (alreadyAssigned) {
-                 return res.status(400).json({ success: false, message: 'Reviewer already assigned' });
-            }
-            
-            // Limit directly to 5
-            if (article.reviewers.length >= 5) {
-                return res.status(400).json({ success: false, message: 'Maximum 5 reviewers allowed' });
-            }
-
-            article.reviewers.push({ user: reviewerId, status: 'invited' });
-            markEditorActivity(article, req.user);
-
-            const updatedArticle = await article.save();
-
-            // Create notification for reviewer
-            try {
-                await Notification.create({
-                    title: 'New Review Invitation',
-                    message: `You have been invited to review the manuscript: "${article.title}"`,
-                    type: 'important',
-                    recipient: reviewerId,
-                    createdBy: req.user._id,
-                    link: '/reviewer'
-                });
-            } catch (notifError) {
-                console.error('Failed to create notification:', notifError);
-                // Don't fail the whole request if notification fails
-            }
-
-            res.json(updatedArticle);
-        } else {
-            res.status(404).json({ success: false, message: 'Article not found' });
+        if (!isValidObjectId(reviewerId)) {
+            return res.status(400).json({ success: false, message: 'Choose a reviewer' });
         }
+        const article = await loadArticle(req, res);
+        if (!article) return;
+
+        const reviewer = await User.findById(reviewerId).select('_id name email role');
+        if (!reviewer || !['reviewer', 'admin'].includes(reviewer.role)) {
+            return res.status(400).json({ success: false, message: 'This user is not a reviewer' });
+        }
+
+        // Conflicts of interest: nobody reviews their own paper or a paper they co-wrote,
+        // and the author's opposed reviewers are never invited
+        const reviewerEmail = normalizeEmail(reviewer.email);
+        if (article.submittedBy && article.submittedBy.equals(reviewer._id)) {
+            return res.status(400).json({ success: false, message: 'Conflict of interest: this reviewer submitted the paper' });
+        }
+        if ((article.authors || []).some(a => normalizeEmail(a.email) === reviewerEmail)) {
+            return res.status(400).json({ success: false, message: 'Conflict of interest: this reviewer is an author of the paper' });
+        }
+        if ((article.opposedReviewers || []).some(o => o.email && normalizeEmail(o.email) === reviewerEmail)) {
+            return res.status(400).json({ success: false, message: 'The author asked for this reviewer to be excluded' });
+        }
+
+        if (!article.reviewers) article.reviewers = [];
+        if (article.reviewers.some(r => r.user && r.user.equals(reviewer._id))) {
+            return res.status(400).json({ success: false, message: 'Reviewer already assigned' });
+        }
+        if (article.reviewers.length >= 5) {
+            return res.status(400).json({ success: false, message: 'Maximum 5 reviewers allowed' });
+        }
+
+        article.reviewers.push({ user: reviewer._id, status: 'invited' });
+        markEditorActivity(article, req.user);
+        const updatedArticle = await article.save();
+
+        try {
+            await Notification.create({
+                title: 'New Review Invitation',
+                message: `You have been invited to review the manuscript: "${article.title}"`,
+                type: 'important',
+                recipient: reviewer._id,
+                createdBy: req.user._id,
+                link: '/reviewer'
+            });
+        } catch (notifError) {
+            console.error('Failed to create notification:', notifError);
+        }
+
+        res.json(updatedArticle);
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error, 'Assign reviewer error');
     }
 });
 
@@ -535,17 +546,13 @@ router.put('/:id/assign', protect, admin, async (req, res) => {
 // @access  Private/Admin
 router.delete('/:id/reviewers/:reviewerId', protect, admin, async (req, res) => {
     try {
-        const article = await Article.findById(req.params.id);
-        if (article) {
-             // Remove the reviewer from the array
-             article.reviewers = article.reviewers.filter(r => r.user.toString() !== req.params.reviewerId);
-             await article.save();
-             res.json({ success: true, message: 'Reviewer removed' });
-        } else {
-            res.status(404).json({ success: false, message: 'Article not found' });
-        }
+        const article = await loadArticle(req, res);
+        if (!article) return;
+        article.reviewers = article.reviewers.filter(r => !sameId(r.user, req.params.reviewerId));
+        await article.save();
+        res.json({ success: true, message: 'Reviewer removed' });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error);
     }
 });
 
@@ -555,44 +562,46 @@ router.delete('/:id/reviewers/:reviewerId', protect, admin, async (req, res) => 
 router.put('/:id/respond-invitation', protect, async (req, res) => {
     const { response } = req.body; // 'accepted' or 'declined'
     try {
-        const article = await Article.findById(req.params.id);
-        if (!article) {
-            return res.status(404).json({ success: false, message: 'Article not found' });
+        if (!['accepted', 'declined'].includes(response)) {
+            return res.status(400).json({ success: false, message: 'Invalid response' });
         }
+        const article = await loadArticle(req, res);
+        if (!article) return;
 
-        const reviewerEntry = article.reviewers.find(r => r.user && r.user.toString() === req.user._id.toString());
+        const reviewerEntry = article.reviewers.find(r => r.user && r.user.equals(req.user._id));
         if (!reviewerEntry) {
             return res.status(401).json({ success: false, message: 'Invitation not found for your account' });
         }
-
-        if (response === 'accepted') {
-            reviewerEntry.status = 'accepted';
-            article.status = 'under_review';
-        } else if (response === 'declined') {
-            reviewerEntry.status = 'declined';
-        } else {
-            return res.status(400).json({ success: false, message: 'Invalid response' });
+        if (reviewerEntry.status !== 'invited') {
+            return res.status(400).json({ success: false, message: 'You have already responded to this invitation' });
         }
 
+        reviewerEntry.status = response;
+        if (response === 'accepted' && ['submitted', 'under_review'].includes(article.status)) {
+            article.status = 'under_review';
+        }
         await article.save();
 
-        // Notify admins about the response
+        // Only editors are told (never a broadcast: reviewer identities are confidential)
         try {
-            await Notification.create({
-                title: `Reviewer ${response.charAt(0).toUpperCase() + response.slice(1)}`,
-                message: `Reviewer response for manuscript: "${article.title}". Decision: ${response}`,
-                type: response === 'accepted' ? 'update' : 'warning',
-                targetRoles: ['all'], // Admins check all notifications
-                createdBy: req.user._id, // The reviewer who responded
-                link: '/admin'
-            });
+            const admins = await User.find({ role: 'admin' }).select('_id');
+            if (admins.length) {
+                await Notification.insertMany(admins.map(a => ({
+                    title: `Reviewer ${response === 'accepted' ? 'Accepted' : 'Declined'}`,
+                    message: `${req.user.name} ${response} the invitation to review ${article.manuscriptId || 'a manuscript'}: "${article.title}"`,
+                    type: response === 'accepted' ? 'update' : 'warning',
+                    recipient: a._id,
+                    createdBy: req.user._id,
+                    link: '/admin'
+                })));
+            }
         } catch (notifError) {
             console.error('Failed to create notification for admin:', notifError);
         }
 
         res.json({ success: true, message: `Invitation ${response}` });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error, 'Respond invitation error');
     }
 });
 
@@ -613,14 +622,13 @@ router.put('/:id', protect, async (req, res) => {
   } = req.body;
 
   try {
-    const article = await Article.findById(req.params.id);
+    const article = await loadArticle(req, res);
+    if (!article) return;
 
-    if (article) {
+    {
       // Check permission: Admin or Assigned Reviewer
       const isAdmin = req.user.role === 'admin';
-      
-      // Check if user is one of the reviewers
-      const reviewerEntry = article.reviewers.find(r => r.user && r.user.toString() === req.user._id.toString());
+      const reviewerEntry = article.reviewers.find(r => r.user && r.user.equals(req.user._id));
       const isReviewer = !!reviewerEntry;
 
       if (!isAdmin && !isReviewer) {
@@ -628,6 +636,13 @@ router.put('/:id', protect, async (req, res) => {
       }
 
       if (isAdmin) {
+          const STATUSES = Article.schema.path('status').enumValues;
+          if (status !== undefined && !STATUSES.includes(status)) {
+              return res.status(400).json({ success: false, message: 'Invalid status' });
+          }
+          if (authors !== undefined && (!Array.isArray(authors) || authors.length === 0 || authors.length > 30)) {
+              return res.status(400).json({ success: false, message: 'Authors must be a non-empty list' });
+          }
           // Proofreading has its own routes (routes/proofRoutes.js): it starts with a list of points
           if (status === 'proofreading' && article.status !== 'proofreading') {
               return res.status(400).json({ success: false, message: 'Use "Send for proofreading" to start proofreading' });
@@ -643,34 +658,40 @@ router.put('/:id', protect, async (req, res) => {
           }
           // Admin can update global status and details
            if (status) article.status = status;
-           if (reviewerComments !== undefined) article.reviewerComments = reviewerComments;
-           if (title) article.title = title;
-           if (abstract) article.abstract = abstract;
+           if (reviewerComments !== undefined) article.reviewerComments = cleanString(reviewerComments, 32768);
+           if (title) article.title = cleanString(title, 500);
+           if (abstract) article.abstract = cleanString(abstract, 5000);
            if (authors) article.authors = authors;
            if (articleNumber) article.articleNumber = articleNumber;
-           if (issue) article.issue = issue;
-           if (doi !== undefined) article.doi = doi;
+           if (issue) article.issue = cleanString(issue, 200);
+           if (doi !== undefined) article.doi = cleanString(doi, 200);
            if (publishedDate !== undefined) {
                article.publishedDate = publishedDate ? new Date(publishedDate) : null;
            }
            markEditorActivity(article, req.user);
 
       } else if (isReviewer) {
-          // Reviewer updates THEIR specific entry
-          // Mark reviewer as completed now that they've submitted
+          // A reviewer can only record their own recommendation, and only after
+          // accepting the invitation. The paper's status is the editor's decision.
+          if (!['accepted', 'completed'].includes(reviewerEntry.status)) {
+              return res.status(400).json({ success: false, message: 'Accept the invitation before submitting a review' });
+          }
+          if (!['accepted', 'rejected', 'revision_required'].includes(status)) {
+              return res.status(400).json({ success: false, message: 'Choose a recommendation' });
+          }
           reviewerEntry.status = 'completed';
-          reviewerEntry.comments = reviewerComments || reviewerEntry.comments;
-          reviewerEntry.decision = status; // Record their recommendation
+          reviewerEntry.comments = typeof reviewerComments === 'string' && reviewerComments.trim()
+              ? reviewerComments.trim().slice(0, 32768)
+              : reviewerEntry.comments;
+          reviewerEntry.decision = status;
           reviewerEntry.date = Date.now();
       }
-      
+
       const updatedArticle = await article.save();
-      res.json(updatedArticle);
-    } else {
-      res.status(404).json({ success: false, message: 'Article not found' });
+      res.json(isAdmin ? updatedArticle : toReviewerArticle(updatedArticle, req.user));
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error, 'Update article error');
   }
 });
 
@@ -679,16 +700,12 @@ router.put('/:id', protect, async (req, res) => {
 // @access  Private/Admin
 router.delete('/:id', protect, admin, async (req, res) => {
     try {
-        const article = await Article.findById(req.params.id);
-
-        if (article) {
-            await Article.deleteOne({ _id: req.params.id }); 
-            res.json({ success: true, message: 'Article removed' });
-        } else {
-            res.status(404).json({ success: false, message: 'Article not found' });
-        }
+        const article = await loadArticle(req, res);
+        if (!article) return;
+        await Article.deleteOne({ _id: article._id });
+        res.json({ success: true, message: 'Article removed' });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        serverError(res, error);
     }
 });
 
@@ -698,18 +715,17 @@ router.delete('/:id', protect, admin, async (req, res) => {
 router.put('/:id/doi', protect, admin, async (req, res) => {
   const { doi } = req.body;
   try {
-    const article = await Article.findById(req.params.id);
+    const article = await loadArticle(req, res);
+    if (!article) return;
 
-    if (article) {
-      article.doi = doi || `10.66153/jaeid.${new Date().getFullYear()}.${article.articleNumber || article._id.toString().slice(-4)}`;
+    {
+      article.doi = cleanString(doi, 200) || `10.66153/jaeid.${new Date().getFullYear()}.${article.articleNumber || article._id.toString().slice(-4)}`;
       const updatedArticle = await article.save();
       // await clearCache(`article_${req.params.id}`);
       res.json(updatedArticle);
-    } else {
-      res.status(404).json({ success: false, message: 'Article not found' });
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -718,10 +734,8 @@ router.put('/:id/doi', protect, admin, async (req, res) => {
 // @access  Private/Admin
 router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
   try {
-    const article = await Article.findById(req.params.id);
-    if (!article) {
-      return res.status(404).json({ success: false, message: 'Article not found' });
-    }
+    const article = await loadArticle(req, res);
+    if (!article) return;
 
     // Parse issue details
     const volumeMatch = article.issue ? article.issue.match(/Vol (\d+)/i) : null;
@@ -804,9 +818,13 @@ router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
     }
 
     const doi = article.doi || `10.66153/jaeid.${pubYear}.${article.articleNumber || article._id.toString().slice(-4)}`;
-    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || 'https://www.jaeid.com';
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://journal-site-server-1.onrender.com';
-    const articleUrl = `${siteUrl}/article/${article._id}`;
+    // Landing page on the public site (jaieid.com) and file links on this API (PUBLIC_API_URL)
+    const siteUrl = SITE_URL();
+    const apiUrl = API_URL();
+    const articleSlug = article.articleNumber && volumeMatch && issueMatch
+      ? `volume${volume}/issue${issueNum}/article${article.articleNumber}`
+      : article._id;
+    const articleUrl = `${siteUrl}/article/${articleSlug}`;
     
     // Construct PDF url
     let pdfUrl = '';
@@ -819,7 +837,7 @@ router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
     const xml = `<?xml version="1.0" encoding="utf-8"?>
 <doi_batch xmlns="http://www.crossref.org/schema/5.4.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:jats="http://www.ncbi.nlm.nih.gov/JATS1" xmlns:ai="http://www.crossref.org/AccessIndicators.xsd" version="5.4.0" xsi:schemaLocation="http://www.crossref.org/schema/5.4.0 https://www.crossref.org/schemas/crossref5.4.0.xsd">
   <head>
-    <doi_batch_id>JAEID_${timestamp}</doi_batch_id>
+    <doi_batch_id>JAIEID_${timestamp}</doi_batch_id>
     <timestamp>${timestamp}</timestamp>
     <depositor>
       <depositor_name>Trueline Publisher</depositor_name>
@@ -831,7 +849,7 @@ router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
     <journal>
       <journal_metadata>
         <full_title>Journal of AI Enabled Innovation and Discovery</full_title>
-        <abbrev_title>JAEID</abbrev_title>
+        <abbrev_title>JAIEID</abbrev_title>
         <issn media_type="electronic">2583-9942</issn>
       </journal_metadata>
       <journal_issue>
@@ -888,10 +906,10 @@ router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
 </doi_batch>`;
 
     res.header('Content-Type', 'application/xml');
-    res.header('Content-Disposition', `attachment; filename="jaeid-crossref-${article._id}.xml"`);
+    res.header('Content-Disposition', `attachment; filename="jaieid-crossref-${article._id}.xml"`);
     res.send(xml);
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -901,13 +919,17 @@ router.get('/:id/crossref-xml', protect, admin, async (req, res) => {
 router.put('/:id/issue', protect, admin, async (req, res) => {
   const { issue, articleNumber, publishedDate } = req.body;
   try {
-    const article = await Article.findById(req.params.id);
+    if (typeof issue !== 'string' || !issue.trim()) {
+      return res.status(400).json({ success: false, message: 'Choose an issue' });
+    }
+    const article = await loadArticle(req, res);
+    if (!article) return;
 
-    if (article) {
+    {
       if (article.status === 'proofreading') {
         return res.status(400).json({ success: false, message: 'Finish or cancel proofreading before publishing this paper' });
       }
-      article.issue = issue;
+      article.issue = issue.trim().slice(0, 200);
       article.status = 'published'; // Auto-publish
       markEditorActivity(article, req.user);
       if (articleNumber) {
@@ -921,11 +943,9 @@ router.put('/:id/issue', protect, admin, async (req, res) => {
       const updatedArticle = await article.save();
       // await clearCache(`article_${req.params.id}`);
       res.json(updatedArticle);
-    } else {
-      res.status(404).json({ success: false, message: 'Article not found' });
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 
@@ -937,18 +957,21 @@ router.put('/:id/issue', protect, admin, async (req, res) => {
 router.put('/:id/pdf', protect, admin, async (req, res) => {
   const { pdfUrl } = req.body;
   try {
-    const article = await Article.findById(req.params.id);
+    // Only web addresses (never javascript: or data: links) can become the article PDF
+    if (pdfUrl !== '' && pdfUrl !== null && !(typeof pdfUrl === 'string' && /^https?:\/\/[^\s]+$/i.test(pdfUrl))) {
+      return res.status(400).json({ success: false, message: 'The PDF address must start with http:// or https://' });
+    }
+    const article = await loadArticle(req, res);
+    if (!article) return;
 
-    if (article) {
-      article.pdfUrl = pdfUrl;
+    {
+      article.pdfUrl = pdfUrl || undefined;
       const updatedArticle = await article.save();
       // await clearCache(`article_${req.params.id}`);
       res.json(updatedArticle);
-    } else {
-      res.status(404).json({ success: false, message: 'Article not found' });
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error);
   }
 });
 

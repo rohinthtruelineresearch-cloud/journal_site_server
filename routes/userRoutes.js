@@ -1,27 +1,23 @@
 const express = require('express');
 const router = express.Router();
-
-router.use((req, res, next) => {
-  console.log('--- Entering User Routes ---');
-  console.log('User Route Path:', req.path);
-  next();
-});
-const User = require('../models/User');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const passport = require('passport');
-const { protect } = require('../middleware/authMiddleware');
-const crypto = require('crypto');
+const User = require('../models/User');
+const { protect, admin } = require('../middleware/authMiddleware');
 const sendEmail = require('../utils/sendEmail');
 const { isAllowedOrigin } = require('../config/allowedOrigins');
+const {
+  isValidEmail, normalizeEmail, isValidObjectId, passwordProblem, cleanString,
+} = require('../utils/validation');
 
 // Login sessions last 7 days (token and cookie must match)
 const TOKEN_LIFETIME_DAYS = 7;
 
-const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET, {
-    expiresIn: `${TOKEN_LIFETIME_DAYS}d`,
-  });
-};
+const generateToken = (id) => jwt.sign({ id: String(id) }, process.env.JWT_SECRET, {
+  expiresIn: `${TOKEN_LIFETIME_DAYS}d`,
+  algorithm: 'HS256',
+});
 
 const cookieOptions = {
   httpOnly: true,
@@ -31,63 +27,69 @@ const cookieOptions = {
   path: '/'
 };
 
-const frontendUrl = () => process.env.FRONTEND_URL || 'http://localhost:3000';
+const frontendUrl = () => (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
 
+const serverError = (res, error, label) => {
+  console.error(`${label}:`, error);
+  res.status(500).json({
+    success: false,
+    message: process.env.NODE_ENV === 'production' ? 'Server error' : error.message,
+  });
+};
+
+// Existing accounts may have been stored with capital letters, so match both forms
+const findByEmail = (email) => {
+  const raw = typeof email === 'string' ? email.trim() : '';
+  const lower = raw.toLowerCase();
+  if (!raw) return null;
+  return User.findOne({ email: { $in: [...new Set([raw, lower])] } });
+};
+
+const PROFILE_FIELDS = [
+  'orcid', 'workplace', 'jobType', 'title', 'firstName', 'middleName', 'lastName', 'facebook',
+  'twitter', 'affiliation', 'address1', 'address2', 'zipCode', 'city', 'country', 'expertise', 'biography',
+];
+const profileJson = (user) => ({
+  _id: user._id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  ...Object.fromEntries(PROFILE_FIELDS.map(f => [f, user[f]])),
+});
 
 // @desc    Register a new user
 // @route   POST /api/users/register
 // @access  Public
+// New accounts are always authors: the role cannot be chosen here.
 router.post('/register', async (req, res) => {
-  const { name, email, password } = req.body;
+  const name = cleanString(req.body && req.body.name, 200);
+  const email = normalizeEmail(req.body && req.body.email);
+  const { password } = req.body || {};
 
-  // Password Validation
-  if (password.length < 8) {
-    return res.status(400).json({ success: false, message: 'Password must be at least 8 characters long' });
-  }
-  if (!/[A-Z]/.test(password)) {
-    return res.status(400).json({ success: false, message: 'Password must contain at least one uppercase letter' });
-  }
-  if (!/[a-z]/.test(password)) {
-    return res.status(400).json({ success: false, message: 'Password must contain at least one lowercase letter' });
-  }
-  if (!/[0-9]/.test(password)) {
-    return res.status(400).json({ success: false, message: 'Password must contain at least one number' });
-  }
-  if (!/[!@#$%^&*(),.?":{}|<>]/.test(password)) {
-    return res.status(400).json({ success: false, message: 'Password must contain at least one symbol' });
-  }
-  if (name && password.toLowerCase() === name.toLowerCase()) {
-    return res.status(400).json({ success: false, message: 'Password cannot be the same as your name' });
-  }
+  if (!name) return res.status(400).json({ success: false, message: 'Please enter your name' });
+  if (!isValidEmail(email)) return res.status(400).json({ success: false, message: 'Please enter a valid email address' });
+  const problem = passwordProblem(password, name);
+  if (problem) return res.status(400).json({ success: false, message: problem });
 
   try {
-    const userExists = await User.findOne({ email });
-
-    if (userExists) {
+    if (await findByEmail(email)) {
       return res.status(400).json({ success: false, message: 'User already exists' });
     }
 
-    const user = await User.create({
-      name,
-      email,
-      password,
+    const user = await User.create({ name, email, password });
+    const token = generateToken(user._id);
+    res.cookie('jwt', token, cookieOptions);
+
+    res.status(201).json({
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      token,
     });
-
-    if (user) {
-      const token = generateToken(user._id);
-      res.cookie('jwt', token, cookieOptions);
-
-      res.status(201).json({
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-      });
-    } else {
-      res.status(400).json({ success: false, message: 'Invalid user data' });
-    }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    if (error && error.code === 11000) return res.status(400).json({ success: false, message: 'User already exists' });
+    serverError(res, error, 'Register error');
   }
 });
 
@@ -95,14 +97,17 @@ router.post('/register', async (req, res) => {
 // @route   POST /api/users/login
 // @access  Public
 router.post('/login', async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+    return res.status(400).json({ success: false, message: 'Please enter your email and password' });
+  }
 
   try {
-    const user = await User.findOne({ email });
+    const user = await findByEmail(email);
 
-    if (user && (await user.matchPassword(password))) {
+    // Google-only accounts have no password
+    if (user && user.password && (await user.matchPassword(password))) {
       const token = generateToken(user._id);
-
       res.cookie('jwt', token, cookieOptions);
 
       res.json({
@@ -110,13 +115,13 @@ router.post('/login', async (req, res) => {
         name: user.name,
         email: user.email,
         role: user.role,
-        token: generateToken(user._id),
+        token,
       });
     } else {
       res.status(401).json({ success: false, message: 'Invalid email or password' });
     }
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error, 'Login error');
   }
 });
 
@@ -124,179 +129,109 @@ router.post('/login', async (req, res) => {
 // @route   POST /api/users/logout
 // @access  Public
 router.post('/logout', (req, res) => {
-  // 1. Clear with current global options
+  // Clear the cookie with every combination of options it may have been set with
   res.cookie('jwt', '', { ...cookieOptions, maxAge: 0, expires: new Date(0) });
-
-  // 2. Clear with 'Production' style (Secure, None)
-  res.cookie('jwt', '', { 
-    httpOnly: true, 
-    secure: true, 
-    sameSite: 'None', 
-    expires: new Date(0),
-    path: '/' 
-  });
-  
-  // 3. Clear with 'Dev' style (Not Secure, Lax)
-  res.cookie('jwt', '', { 
-    httpOnly: true, 
-    secure: false, 
-    sameSite: 'Lax', 
-    expires: new Date(0),
-    path: '/' 
-  });
-
-  // 4. Clear matching possible router mount paths
+  res.cookie('jwt', '', { httpOnly: true, secure: true, sameSite: 'None', expires: new Date(0), path: '/' });
+  res.cookie('jwt', '', { httpOnly: true, secure: false, sameSite: 'Lax', expires: new Date(0), path: '/' });
   res.clearCookie('jwt', { path: '/api/users' });
   res.clearCookie('jwt', { path: '/api' });
-  
-  // 5. Clear default (no path, just in case)
   res.clearCookie('jwt');
-  
-  // Force client to clear data
+
   res.setHeader('Clear-Site-Data', '"cookies", "storage"');
-  
   res.status(200).json({ success: true, message: 'Logged out successfully' });
 });
 
 // @desc    Auth with Google
 // @route   GET /api/users/auth/google
 // @access  Public
-router.get(
-  '/auth/google',
-  (req, res, next) => {
-    const state = req.query.from;
-    const authenticator = passport.authenticate('google', { 
-      scope: ['profile', 'email'],
-      state: state
-    });
-    authenticator(req, res, next);
-  }
-);
+router.get('/auth/google', (req, res, next) => {
+  // "from" is where to send the user back to; only our own sites are accepted
+  const from = typeof req.query.from === 'string' && isAllowedOrigin(req.query.from)
+    ? new URL(req.query.from).origin
+    : undefined;
+  passport.authenticate('google', { scope: ['profile', 'email'], state: from, session: false })(req, res, next);
+});
 
 // @desc    Update user profile
 // @route   PUT /api/users/profile
 // @access  Private
 router.put('/profile', protect, async (req, res) => {
-  const user = await User.findById(req.user._id);
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+    const body = req.body || {};
 
-  if (user) {
-    user.name = req.body.name || user.name;
-    user.email = req.body.email || user.email;
-    if (req.body.password) {
-      user.password = req.body.password;
+    if (typeof body.name === 'string' && body.name.trim()) user.name = body.name.trim().slice(0, 200);
+
+    // Changing the email: it must be valid and not belong to another account
+    if (typeof body.email === 'string' && body.email.trim() && normalizeEmail(body.email) !== normalizeEmail(user.email)) {
+      const email = normalizeEmail(body.email);
+      if (!isValidEmail(email)) return res.status(400).json({ success: false, message: 'Please enter a valid email address' });
+      const existing = await findByEmail(email);
+      if (existing && !existing._id.equals(user._id)) {
+        return res.status(400).json({ success: false, message: 'This email is already used by another account' });
+      }
+      user.email = email;
     }
-    
-    // Update additional profile fields
-    user.orcid = req.body.orcid || user.orcid;
-    user.workplace = req.body.workplace || user.workplace;
-    user.jobType = req.body.jobType || user.jobType;
-    user.title = req.body.title || user.title;
-    user.firstName = req.body.firstName || user.firstName;
-    user.middleName = req.body.middleName || user.middleName;
-    user.lastName = req.body.lastName || user.lastName;
-    user.facebook = req.body.facebook || user.facebook;
-    user.twitter = req.body.twitter || user.twitter;
-    user.affiliation = req.body.affiliation || user.affiliation;
-    user.address1 = req.body.address1 || user.address1;
-    user.address2 = req.body.address2 || user.address2;
-    user.zipCode = req.body.zipCode || user.zipCode;
-    user.city = req.body.city || user.city;
-    user.country = req.body.country || user.country;
-    user.biography = req.body.biography || user.biography;
+
+    // Changing the password: the current one is required (when the account has one)
+    if (body.password) {
+      if (user.password && !(typeof body.currentPassword === 'string' && await user.matchPassword(body.currentPassword))) {
+        return res.status(400).json({ success: false, message: 'Your current password is incorrect' });
+      }
+      const problem = passwordProblem(body.password, user.name);
+      if (problem) return res.status(400).json({ success: false, message: problem });
+      user.password = body.password;
+    }
+
+    // Profile details only; the role can never be changed here
+    for (const field of PROFILE_FIELDS) {
+      if (typeof body[field] === 'string' && body[field].trim()) {
+        user[field] = body[field].trim().slice(0, field === 'biography' ? 5000 : 300);
+      }
+    }
 
     const updatedUser = await user.save();
-
-    res.json({
-      _id: updatedUser._id,
-      name: updatedUser.name,
-      email: updatedUser.email,
-      role: updatedUser.role,
-      token: generateToken(updatedUser._id),
-      // Return all profile fields
-        orcid: updatedUser.orcid,
-        workplace: updatedUser.workplace,
-        jobType: updatedUser.jobType,
-        title: updatedUser.title,
-        firstName: updatedUser.firstName,
-        middleName: updatedUser.middleName,
-        lastName: updatedUser.lastName,
-        facebook: updatedUser.facebook,
-        twitter: updatedUser.twitter,
-        affiliation: updatedUser.affiliation,
-        address1: updatedUser.address1,
-        address2: updatedUser.address2,
-        zipCode: updatedUser.zipCode,
-        city: updatedUser.city,
-        country: updatedUser.country,
-        biography: updatedUser.biography,
-    });
-  } else {
-    res.status(404).json({ success: false, message: 'User not found' });
+    res.json({ ...profileJson(updatedUser), token: generateToken(updatedUser._id) });
+  } catch (error) {
+    serverError(res, error, 'Profile update error');
   }
 });
 
 // @desc    Get user profile
 // @route   GET /api/users/profile
 // @access  Private
-// Debugging Protect Middleware
-console.log('Protect Type:', typeof protect);
-
-router.get('/profile', (req, res, next) => {
-  console.log('--- Inside Profile Route Handler (Pre-Protect) ---');
-  next();
-}, protect, async (req, res) => {
-  const user = await User.findById(req.user._id);
-
-  if (user) {
+router.get('/profile', protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
     res.set('ETag', false); // Disable ETag to prevent 304
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.json({
-      _id: user._id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      // Return all profile fields
-        orcid: user.orcid,
-        workplace: user.workplace,
-        jobType: user.jobType,
-        title: user.title,
-        firstName: user.firstName,
-        middleName: user.middleName,
-        lastName: user.lastName,
-        facebook: user.facebook,
-        twitter: user.twitter,
-        affiliation: user.affiliation,
-        address1: user.address1,
-        address2: user.address2,
-        zipCode: user.zipCode,
-        city: user.city,
-        country: user.country,
-        biography: user.biography,
-    });
-  } else {
-    res.status(404).json({ success: false, message: 'User not found' });
+    res.json(profileJson(user));
+  } catch (error) {
+    serverError(res, error, 'Profile error');
   }
 });
 
 // @desc    Get all users (with optional role filter)
 // @route   GET /api/users
 // @access  Private/Admin
-router.get('/', protect, async (req, res) => {
-    if (req.user.role !== 'admin') {
-        return res.status(401).json({ success: false, message: 'Not authorized' });
+router.get('/', protect, admin, async (req, res) => {
+  try {
+    const { role } = req.query;
+    const query = {};
+    if (role !== undefined) {
+      if (!User.schema.path('role').enumValues.includes(role)) {
+        return res.status(400).json({ success: false, message: 'Unknown role' });
+      }
+      query.role = role;
     }
-
-    try {
-        const { role } = req.query;
-        let query = {};
-        if (role) {
-            query.role = role;
-        }
-        const users = await User.find(query).select('-password');
-        res.json(users);
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
+    const users = await User.find(query)
+      .select('-password -resetPasswordToken -resetPasswordExpire -oauthCode -oauthCodeExpire -googleId');
+    res.json(users);
+  } catch (error) {
+    serverError(res, error, 'List users error');
+  }
 });
 
 // @desc    Google auth callback
@@ -322,7 +257,7 @@ router.get(
       const code = user.getOAuthCode();
       await user.save({ validateBeforeSave: false });
 
-      res.redirect(`${targetUrl}/login?success=true&code=${code}`);
+      res.redirect(`${targetUrl}/login?success=true&code=${encodeURIComponent(code)}`);
     } catch (error) {
       console.error('Google callback error:', error.message);
       res.redirect(`${frontendUrl()}/login?error=google`);
@@ -335,9 +270,9 @@ router.get(
 // @access  Public (requires a valid, unused, unexpired code)
 router.post('/auth/exchange', async (req, res) => {
   try {
-    const { code } = req.body;
-    if (!code || typeof code !== 'string') {
-      return res.status(400).json({ success: false, message: 'Sign-in code missing' });
+    const { code } = req.body || {};
+    if (!code || typeof code !== 'string' || !/^[a-f0-9]{64}$/.test(code)) {
+      return res.status(400).json({ success: false, message: 'Sign-in code missing or invalid' });
     }
 
     const hashed = crypto.createHash('sha256').update(code).digest('hex');
@@ -362,109 +297,122 @@ router.post('/auth/exchange', async (req, res) => {
       token,
     });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    serverError(res, error, 'Code exchange error');
   }
 });
+
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const RESET_REPLY = 'If an account exists for this email, a password reset link has been sent.';
 
 // @desc    Forgot Password
 // @route   POST /api/users/forgotpassword
 // @access  Public
-router.post('/forgotpassword', async (req, res, next) => {
-  const user = await User.findOne({ email: req.body.email });
-
-  if (!user) {
-    return res.status(404).json({ success: false, error: 'There is no user with that email.' }); // Don't leak exists/not exists in prod usually, but fine here
+// Always gives the same answer, so the form cannot be used to find out who has an account.
+router.post('/forgotpassword', async (req, res) => {
+  const email = normalizeEmail(req.body && req.body.email);
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ success: false, error: 'Please enter a valid email address', message: 'Please enter a valid email address' });
   }
 
-  // Get reset token
-  const resetToken = user.getResetPasswordToken();
-
-  await user.save({ validateBeforeSave: false });
-
-  // Create reset url
-  const resetUrl = `${frontendUrl()}/reset-password/${resetToken}`;
-
-  const message = `You are receiving this email because you (or someone else) has requested the reset of a password. Please make a PUT request to: \n\n ${resetUrl}`;
-
   try {
-    await sendEmail({
-      email: user.email,
-      subject: 'Password Reset Token',
-      message,
-      html: `
-        <h1>You have requested a password reset</h1>
-        <p>Please go to this link to reset your password:</p>
-        <a href=${resetUrl} clicktracking=off>${resetUrl}</a>
-      `
-    });
+    const user = await findByEmail(email);
+    if (user) {
+      const resetToken = user.getResetPasswordToken();
+      await user.save({ validateBeforeSave: false });
 
-    res.status(200).json({ success: true, data: 'Email sent' });
-  } catch (err) {
-    console.log(err);
-    user.resetPasswordToken = undefined;
-    user.resetPasswordExpire = undefined;
-
-    await user.save({ validateBeforeSave: false });
-
-    return res.status(500).json({ success: false, error: err.message });
+      const resetUrl = `${frontendUrl()}/reset-password/${encodeURIComponent(resetToken)}`;
+      try {
+        await sendEmail({
+          email: user.email,
+          subject: 'Reset your JAIEID password',
+          message: `You (or someone else) asked to reset the password for your account.\n\nOpen this link within 10 minutes to choose a new password:\n${resetUrl}\n\nIf you did not ask for this, you can ignore this email; your password will not change.`,
+          html: `
+            <p>You (or someone else) asked to reset the password for your account.</p>
+            <p><a href="${escapeHtml(resetUrl)}" clicktracking="off">Choose a new password</a> (the link works for 10 minutes).</p>
+            <p>If you did not ask for this, you can ignore this email; your password will not change.</p>
+          `,
+        });
+      } catch (err) {
+        console.error('Password reset email failed:', err.message);
+        user.resetPasswordToken = undefined;
+        user.resetPasswordExpire = undefined;
+        await user.save({ validateBeforeSave: false });
+        return res.status(500).json({ success: false, error: 'The email could not be sent. Please try again later.' });
+      }
+    }
+    res.status(200).json({ success: true, data: RESET_REPLY, message: RESET_REPLY });
+  } catch (error) {
+    serverError(res, error, 'Forgot password error');
   }
 });
 
 // @desc    Reset Password
 // @route   PUT /api/users/resetpassword/:resetToken
-// @access  Public
-router.put('/resetpassword/:resetToken', async (req, res, next) => {
-  // Get hashed token
-  const resetPasswordToken = crypto
-    .createHash('sha256')
-    .update(req.params.resetToken)
-    .digest('hex');
+// @access  Public (requires the emailed token)
+router.put('/resetpassword/:resetToken', async (req, res) => {
+  try {
+    const { resetToken } = req.params;
+    if (!/^[a-f0-9]{40,128}$/.test(resetToken)) {
+      return res.status(400).json({ success: false, error: 'Invalid or expired reset link', message: 'Invalid or expired reset link' });
+    }
 
-  const user = await User.findOne({
-    resetPasswordToken,
-    resetPasswordExpire: { $gt: Date.now() },
-  });
+    const resetPasswordToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+    const user = await User.findOne({
+      resetPasswordToken,
+      resetPasswordExpire: { $gt: Date.now() },
+    });
+    if (!user) {
+      return res.status(400).json({ success: false, error: 'Invalid or expired reset link', message: 'Invalid or expired reset link' });
+    }
 
-  if (!user) {
-    return res.status(400).json({ success: false, error: 'Invalid token' });
+    const problem = passwordProblem(req.body && req.body.password, user.name);
+    if (problem) return res.status(400).json({ success: false, error: problem, message: problem });
+
+    user.password = req.body.password;
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpire = undefined;
+    // A pending Google sign-in code is useless after a reset; drop it too
+    user.oauthCode = undefined;
+    user.oauthCodeExpire = undefined;
+    await user.save();
+
+    res.status(200).json({ success: true, data: 'Password updated. Please log in with your new password.' });
+  } catch (error) {
+    serverError(res, error, 'Reset password error');
   }
-
-  // Set new password
-  user.password = req.body.password;
-  user.resetPasswordToken = undefined;
-  user.resetPasswordExpire = undefined;
-
-  await user.save();
-
-  res.status(201).json({
-    success: true,
-    data: 'Password Updated Success',
-    token: generateToken(user._id),
-  });
 });
 
 // @desc    Update user role (Admin only)
 // @route   PUT /api/users/:id/role
 // @access  Private/Admin
-router.put('/:id/role', protect, async (req, res) => {
-    if (req.user.role !== 'admin') {
-        return res.status(401).json({ success: false, message: 'Not authorized' });
+router.put('/:id/role', protect, admin, async (req, res) => {
+  const { role } = req.body || {};
+  if (!User.schema.path('role').enumValues.includes(role)) {
+    return res.status(400).json({ success: false, message: 'Unknown role' });
+  }
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(404).json({ success: false, message: 'User not found' });
+  }
+
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+    // Keep at least one admin, and stop admins locking themselves out by mistake
+    if (user.role === 'admin' && role !== 'admin') {
+      if (user._id.equals(req.user._id)) {
+        return res.status(400).json({ success: false, message: 'You cannot remove your own admin role' });
+      }
+      const admins = await User.countDocuments({ role: 'admin' });
+      if (admins <= 1) return res.status(400).json({ success: false, message: 'There must be at least one admin' });
     }
 
-    const { role } = req.body;
-    try {
-        const user = await User.findById(req.params.id);
-        if (user) {
-            user.role = role;
-            await user.save();
-            res.json({ success: true, message: `User role updated to ${role}` });
-        } else {
-            res.status(404).json({ success: false, message: 'User not found' });
-        }
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
+    user.role = role;
+    await user.save({ validateBeforeSave: false });
+    res.json({ success: true, message: `User role updated to ${role}` });
+  } catch (error) {
+    serverError(res, error, 'Role update error');
+  }
 });
-
 
 module.exports = router;

@@ -103,7 +103,7 @@ const checkStaleArticles = async ({ now = new Date(), sendEmails } = {}) => {
   let emailed = false;
   const recipients = admins.map(a => a.email).filter(Boolean);
   if (emailEnabled && recipients.length) {
-    const siteUrl = process.env.FRONTEND_URL || 'https://www.jaeid.com';
+    const siteUrl = process.env.FRONTEND_URL || 'https://www.jaieid.com';
     const rows = due.map(({ article, daysWaiting }) => `
       <tr>
         <td style="padding:6px 10px;border-bottom:1px solid #eee;font-family:monospace">${escapeHtml(label(article))}</td>
