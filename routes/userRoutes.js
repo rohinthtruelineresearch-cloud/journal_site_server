@@ -27,7 +27,11 @@ const cookieOptions = {
   path: '/'
 };
 
-const frontendUrl = () => (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+// Links in emails (password reset) and Google sign-in redirects point at the website
+const frontendUrl = () => (
+  process.env.FRONTEND_URL
+  || (process.env.NODE_ENV === 'production' ? 'https://www.jaieid.com' : 'http://localhost:3000')
+).replace(/\/+$/, '');
 
 const serverError = (res, error, label) => {
   console.error(`${label}:`, error);

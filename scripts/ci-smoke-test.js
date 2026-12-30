@@ -37,7 +37,9 @@ const api = async (route, { method = 'GET', token, json, form } = {}) => {
 const startServer = () => new Promise((resolve, reject) => {
   const server = spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT, STALE_CHECK_ENABLED: 'false' },
+    // SMTP blanked so the test server never sends real email (even when .env has SMTP set):
+    // dotenv does not replace variables that are already set, so emails use the mock sender
+    env: { ...process.env, PORT, STALE_CHECK_ENABLED: 'false', SMTP_EMAIL: '', SMTP_PASSWORD: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';

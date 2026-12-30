@@ -6,7 +6,7 @@ const sendEmail = async (options) => {
     console.log('========================================');
     console.log('           MOCK EMAIL SEND              ');
     console.log('========================================');
-    console.log(`To: ${options.email}`);
+    console.log(`To: ${options.email || '(none)'}${options.cc ? ` | Cc: ${options.cc}` : ''}${options.bcc ? ` | Bcc: ${options.bcc}` : ''}`);
     console.log(`Subject: ${options.subject}`);
     // Messages can contain one-time links (password resets): only print them in development
     if (process.env.NODE_ENV === 'development') console.log(`Message: \n${options.message}`);
@@ -33,6 +33,8 @@ const sendEmail = async (options) => {
   const message = {
     from: `${process.env.FROM_NAME || 'JAIEID Editorial Office'} <${process.env.FROM_EMAIL || process.env.SMTP_EMAIL}>`,
     to: options.email,
+    cc: options.cc,
+    bcc: options.bcc,
     subject: options.subject,
     text: options.message,
     html: options.html

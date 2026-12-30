@@ -10,6 +10,7 @@ const {
   toPublicArticle, toAuthorArticle, toReviewerArticle, serializeArticle,
 } = require('../utils/articleSerializers');
 const { validateSubmission } = require('../utils/submissionValidation');
+const journalEmails = require('../utils/journalEmails');
 const { isValidObjectId, isValidEmail, normalizeEmail, sameId, cleanString } = require('../utils/validation');
 
 // Lists leave out the large proofreading HTML; open a single article to get it
@@ -343,6 +344,9 @@ router.post('/', protect, submissionUpload, async (req, res) => {
       }
     }
 
+    // Confirmation to the author and a heads-up to the editors (sent in the background)
+    journalEmails.submissionReceived(article);
+
     res.status(201).json(toAuthorArticle(article));
   } catch (error) {
     if (error instanceof UploadError) return res.status(400).json({ success: false, message: error.message });
@@ -472,6 +476,8 @@ router.put('/:id/revise', protect, revisionUpload, async (req, res) => {
     } catch (notifError) {
       console.error('Failed to create revision notifications:', notifError);
     }
+    journalEmails.revisionReceived(updatedArticle, revisionNumber);
+    journalEmails.revisionReadyForReviewers(updatedArticle, reopenedReviewerIds, revisionNumber);
 
     res.json(toAuthorArticle(updatedArticle));
   } catch (error) {
@@ -534,6 +540,7 @@ router.put('/:id/assign', protect, admin, async (req, res) => {
         } catch (notifError) {
             console.error('Failed to create notification:', notifError);
         }
+        journalEmails.reviewerInvited(updatedArticle, reviewer);
 
         res.json(updatedArticle);
     } catch (error) {
@@ -577,10 +584,14 @@ router.put('/:id/respond-invitation', protect, async (req, res) => {
         }
 
         reviewerEntry.status = response;
+        const previousStatus = article.status;
         if (response === 'accepted' && ['submitted', 'under_review'].includes(article.status)) {
             article.status = 'under_review';
         }
         await article.save();
+        journalEmails.reviewerResponded(article, req.user, response);
+        // First reviewer to accept: the author is told the paper is now under review
+        journalEmails.statusChanged(article, previousStatus);
 
         // Only editors are told (never a broadcast: reviewer identities are confidential)
         try {
@@ -624,6 +635,7 @@ router.put('/:id', protect, async (req, res) => {
   try {
     const article = await loadArticle(req, res);
     if (!article) return;
+    const previousStatus = article.status;
 
     {
       // Check permission: Admin or Assigned Reviewer
@@ -688,6 +700,12 @@ router.put('/:id', protect, async (req, res) => {
       }
 
       const updatedArticle = await article.save();
+      if (isAdmin) {
+          // Decision emails to the author (with the editor's comments) when the status changed
+          journalEmails.statusChanged(updatedArticle, previousStatus);
+      } else {
+          journalEmails.reviewSubmitted(updatedArticle, req.user, reviewerEntry.decision, reviewerEntry.comments);
+      }
       res.json(isAdmin ? updatedArticle : toReviewerArticle(updatedArticle, req.user));
     }
   } catch (error) {
@@ -929,6 +947,7 @@ router.put('/:id/issue', protect, admin, async (req, res) => {
       if (article.status === 'proofreading') {
         return res.status(400).json({ success: false, message: 'Finish or cancel proofreading before publishing this paper' });
       }
+      const previousStatus = article.status;
       article.issue = issue.trim().slice(0, 200);
       article.status = 'published'; // Auto-publish
       markEditorActivity(article, req.user);
@@ -941,7 +960,7 @@ router.put('/:id/issue', protect, admin, async (req, res) => {
           article.publishedDate = Date.now();
       }
       const updatedArticle = await article.save();
-      // await clearCache(`article_${req.params.id}`);
+      journalEmails.statusChanged(updatedArticle, previousStatus);
       res.json(updatedArticle);
     }
   } catch (error) {
