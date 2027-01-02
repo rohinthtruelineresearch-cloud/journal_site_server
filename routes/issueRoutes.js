@@ -1,7 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const Issue = require('../models/Issue');
+const Article = require('../models/Article');
 const { protect, admin } = require('../middleware/authMiddleware');
+const { isValidObjectId } = require('../utils/validation');
 
 const serverError = (res, error) => {
   console.error('Issue route error:', error);
@@ -91,6 +93,66 @@ router.post('/publish', protect, admin, async (req, res) => {
         } else {
             serverError(res, error);
         }
+    }
+});
+
+// @desc    Edit an issue: publication date, title, description, type
+// @route   PUT /api/issues/:id
+// @access  Private (Admin)
+// body: { publicationDate: "YYYY-MM-DD", title, description, type, applyToArticles }
+// applyToArticles: true also gives every published article in this issue the same
+// published date (used on article pages, in citations and in Google Scholar data).
+router.put('/:id', protect, admin, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(404).json({ success: false, message: 'Issue not found' });
+        }
+        const issue = await Issue.findById(req.params.id);
+        if (!issue) return res.status(404).json({ success: false, message: 'Issue not found' });
+
+        const { publicationDate, title, description, type, applyToArticles } = req.body || {};
+        let date = null;
+        if (publicationDate !== undefined) {
+            if (typeof publicationDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(publicationDate)) {
+                return res.status(400).json({ success: false, message: 'Publication date must be a date (YYYY-MM-DD)' });
+            }
+            date = new Date(`${publicationDate}T00:00:00.000Z`);
+            if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== publicationDate) {
+                return res.status(400).json({ success: false, message: 'Publication date is not a real date' });
+            }
+            issue.publicationDate = date;
+        }
+        if (title !== undefined) {
+            if (typeof title !== 'string') return res.status(400).json({ success: false, message: 'Invalid title' });
+            issue.title = title.trim().slice(0, 200) || `Volume ${issue.volume}, Issue ${issue.issue}`;
+        }
+        if (description !== undefined) {
+            if (typeof description !== 'string') return res.status(400).json({ success: false, message: 'Invalid description' });
+            issue.description = description.trim().slice(0, 5000);
+        }
+        if (type !== undefined) {
+            if (!['regular', 'special'].includes(type)) return res.status(400).json({ success: false, message: 'Invalid issue type' });
+            issue.type = type;
+        }
+        await issue.save();
+
+        let articlesUpdated = 0;
+        if (applyToArticles === true) {
+            const effective = date || issue.publicationDate;
+            // Articles store their issue as text, e.g. "Vol 1, Issue 2"
+            const result = await Article.updateMany(
+                {
+                    status: 'published',
+                    issue: { $regex: `^\\s*Vol\\s*${issue.volume}\\s*,\\s*Issue\\s*${issue.issue}\\s*$`, $options: 'i' },
+                },
+                { $set: { publishedDate: effective } },
+            );
+            articlesUpdated = result.modifiedCount || 0;
+        }
+
+        res.json({ success: true, issue, articlesUpdated });
+    } catch (error) {
+        serverError(res, error);
     }
 });
 
